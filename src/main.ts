@@ -1,0 +1,419 @@
+import * as THREE from 'three'
+import { createEnvironment } from './environment'
+import { createRoad } from './road'
+import { Route, clamp, wrapAngle } from './route'
+import { Simulation, type DriveInput } from './simulation'
+import { createVehicle } from './vehicle'
+import { DriveAudio } from './audio'
+import { qualitySettings, type Quality } from './quality'
+import { createSky } from './sky'
+import { mountUI, element, show, showQuality } from './ui'
+import './style.css'
+
+mountUI(document.querySelector<HTMLElement>('#app')!)
+
+const saved = localStorage.getItem('hai-van-quality')
+let quality: Quality = saved === 'high' || saved === 'medium' ? saved : 'low'
+let muted = localStorage.getItem('hai-van-muted') === 'true'
+let statsVisible = false
+let started = false
+let paused = true
+let hudVisible = true
+let cameraMode = 0
+const cameraNames = ['CHASE VIEW', 'HOOD VIEW', 'DRIVER VIEW']
+const keys = new Set<string>()
+
+function main() {
+  const route = new Route()
+  const sim = new Simulation(route)
+  sim.recover(1050)
+  const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
+  renderer.outputColorSpace = THREE.SRGBColorSpace
+  renderer.toneMapping = THREE.ACESFilmicToneMapping
+  renderer.toneMappingExposure = 1.12
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap
+  renderer.shadowMap.autoUpdate = false
+  element('view').appendChild(renderer.domElement)
+  const scene = new THREE.Scene()
+  scene.background = new THREE.Color(0xb6d1d9)
+  scene.fog = new THREE.FogExp2(0xa6c4d1, 0.00040)
+  // The authored coordinates are east-positive, north-positive. Reflect east
+  // for Three's right-handed render space, with the vehicle and camera mapped
+  // explicitly to keep the driver's left/right controls intuitive.
+  const scenery = new THREE.Group()
+  scenery.scale.x = -1
+  scene.add(scenery)
+  const sunDirection = new THREE.Vector3(-0.68, 0.74, -0.48).normalize()
+  const sky = createSky(scene, sunDirection)
+  const hemisphere = new THREE.HemisphereLight(0xc7e4f4, 0x737657, 2.1)
+  scene.add(hemisphere)
+  const sun = new THREE.DirectionalLight(0xffedd1, 2.6)
+  sun.castShadow = true
+  sun.shadow.camera.left = -75
+  sun.shadow.camera.right = 75
+  sun.shadow.camera.top = 75
+  sun.shadow.camera.bottom = -75
+  sun.shadow.camera.near = 5
+  sun.shadow.camera.far = 270
+  sun.shadow.normalBias = 0.16
+  sun.shadow.bias = -0.0002
+  scene.add(sun, sun.target)
+  createRoad(scenery, route)
+  let environment = createEnvironment(scenery, route, quality)
+  const vehicle = createVehicle()
+  scene.add(vehicle.group)
+  const audio = new DriveAudio()
+  audio.setMuted(muted)
+
+  const shadowCanvas = document.createElement('canvas')
+  shadowCanvas.width = shadowCanvas.height = 64
+  const shadowCtx = shadowCanvas.getContext('2d')!
+  const gradient = shadowCtx.createRadialGradient(32, 32, 4, 32, 32, 32)
+  gradient.addColorStop(0, 'rgba(10,14,11,0.72)')
+  gradient.addColorStop(0.57, 'rgba(10,14,11,0.53)')
+  gradient.addColorStop(0.83, 'rgba(10,14,11,0.25)')
+  gradient.addColorStop(1, 'rgba(15,19,15,0)')
+  shadowCtx.fillStyle = gradient
+  shadowCtx.fillRect(0, 0, 64, 64)
+  const contactShadow = new THREE.Mesh(new THREE.PlaneGeometry(4.3, 6.8),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(shadowCanvas), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 }))
+  contactShadow.rotation.x = -Math.PI / 2
+  contactShadow.renderOrder = 2
+  scene.add(contactShadow)
+
+  const camera = new THREE.PerspectiveCamera(62, 1, 0.075, qualitySettings[quality].far)
+  const desiredCamera = new THREE.Vector3()
+  const desiredLook = new THREE.Vector3()
+  const look = new THREE.Vector3()
+  const logicalPosition = new THREE.Vector3()
+  const shadowPosition = new THREE.Vector3(Infinity, 0, Infinity)
+  let lastShadowYaw = 0
+  let lastShadowAt = -Infinity
+  let snapCamera = true
+  let frameTime = 0
+  let elapsed = 0
+  let accumulator = 0
+  let frames = 0
+  let frameWindow = 0
+  let fps = 0
+  let maxFrameMs = 0
+  let completedMaxFrameMs = 0
+  let lastHudUpdate = 0
+  const fixedStep = 1 / 60
+  const controls: DriveInput = { throttle: 0, brake: 0, steer: 0, handbrake: false }
+
+  function resize() {
+    const preset = qualitySettings[quality]
+    const ratio = Math.min(window.devicePixelRatio || 1, preset.pixelRatio, preset.maxHeight / window.innerHeight)
+    renderer.setPixelRatio(ratio)
+    renderer.setSize(innerWidth, innerHeight)
+    camera.aspect = innerWidth / innerHeight
+    camera.updateProjectionMatrix()
+  }
+  function applyQuality(next: Quality, initial = false) {
+    if (next !== quality && !initial) {
+      environment.dispose()
+      environment = createEnvironment(scenery, route, next)
+    }
+    quality = next
+    const preset = qualitySettings[next]
+    renderer.shadowMap.enabled = preset.shadows
+    renderer.shadowMap.needsUpdate = preset.shadows
+    if (sun.shadow.map) {
+      sun.shadow.map.dispose()
+      sun.shadow.map = null
+    }
+    sun.shadow.mapSize.set(preset.shadowSize, preset.shadowSize)
+    sun.shadow.needsUpdate = true
+    camera.far = preset.far
+    camera.updateProjectionMatrix()
+    resize()
+    localStorage.setItem('hai-van-quality', quality)
+    showQuality(quality)
+  }
+  applyQuality(quality, true)
+  window.addEventListener('resize', resize)
+
+  function readInput() {
+    controls.throttle = Number(keys.has('KeyW') || keys.has('ArrowUp'))
+    controls.brake = Number(keys.has('KeyS') || keys.has('ArrowDown'))
+    controls.steer = Number(keys.has('KeyD') || keys.has('ArrowRight')) - Number(keys.has('KeyA') || keys.has('ArrowLeft'))
+    controls.handbrake = keys.has('Space')
+    return controls
+  }
+  function changeCamera(mode = (cameraMode + 1) % 3) {
+    cameraMode = mode
+    camera.fov = mode === 0 ? 62 : mode === 1 ? 75 : 76
+    camera.updateProjectionMatrix()
+    snapCamera = true
+    element('camera-name').textContent = cameraNames[cameraMode]
+  }
+  function updateCamera(dt: number) {
+    const sin = Math.sin(sim.yaw)
+    const cos = Math.cos(sim.yaw)
+    if (!started) {
+      // An elevated live view across the coastline during the opening menu.
+      desiredCamera.set(-(sim.x - sin * 15 - cos * 6), sim.y + 6.3, sim.z - cos * 15 + sin * 6)
+      desiredLook.set(-(sim.x + sin * 32 + cos * 20), sim.y + 1.5, sim.z + cos * 32 - sin * 20)
+    } else if (cameraMode === 0) {
+      const trailing = 8.6 + Math.abs(sim.speed) * 0.06
+      const cx = sim.x - sin * trailing
+      const cz = sim.z - cos * trailing
+      let cy = Math.max(sim.y + 3.0 + Math.abs(sim.speed) * 0.021, route.terrainHeight(cx, cz) + 1.25)
+      // Sample the sight line so cut slopes cannot hide the car.
+      for (let t = 0.25; t < 1; t += 0.25) {
+        const ground = route.terrainHeight(sim.x + (cx - sim.x) * t, sim.z + (cz - sim.z) * t)
+        cy = Math.max(cy, sim.y + 1.1 + (ground + 0.7 - sim.y - 1.1) / t)
+      }
+      desiredCamera.set(-cx, cy, cz)
+      desiredLook.set(-(sim.x + sin * 11), sim.y + 1.7 + sim.grade * 11, sim.z + cos * 11)
+    } else {
+      const forward = cameraMode === 1 ? 1.13 : 0.07
+      const side = cameraMode === 1 ? 0 : -0.30
+      const height = cameraMode === 1 ? 1.32 : 1.33
+      desiredCamera.set(
+        -(sim.x + sin * forward + cos * side),
+        sim.y + height + sim.grade * forward,
+        sim.z + cos * forward - sin * side,
+      )
+      desiredLook.set(desiredCamera.x - sin * 24, desiredCamera.y + sim.grade * 24, desiredCamera.z + cos * 24)
+    }
+    const blend = snapCamera || (started && cameraMode !== 0)
+      ? 1 : 1 - Math.exp(-dt * 7.2)
+    camera.position.lerp(desiredCamera, blend)
+    look.lerp(desiredLook, blend)
+    if (cameraMode === 0 || !started) {
+      camera.position.y = Math.max(camera.position.y, route.terrainHeight(-camera.position.x, camera.position.z) + 0.75)
+    }
+    camera.lookAt(look)
+    sky.position.copy(camera.position)
+    snapCamera = false
+  }
+
+  function updateVehicle(dt: number) {
+    vehicle.group.position.set(-sim.x, sim.y, sim.z)
+    vehicle.group.rotation.y = -sim.yaw
+    vehicle.update(sim.speed, -sim.steer, sim.braking, paused ? 0 : dt, -sim.grade, -sim.roll)
+    contactShadow.position.set(-sim.x, sim.y + 0.055, sim.z)
+    contactShadow.rotation.set(-Math.PI / 2 - sim.grade, -sim.yaw, 0, 'YXZ')
+    // The cabin has an open interior and a single-sided windshield.
+    logicalPosition.set(sim.x, sim.y, sim.z)
+    environment.update(elapsed, logicalPosition)
+    if (snapCamera || renderer.shadowMap.needsUpdate || (elapsed - lastShadowAt > 0.085 &&
+      (shadowPosition.distanceToSquared(logicalPosition) > 0.25 || Math.abs(wrapAngle(sim.yaw - lastShadowYaw)) > 0.045))) {
+      sun.target.position.set(-sim.x, sim.y + 1.5, sim.z + 12)
+      sun.position.copy(sun.target.position).addScaledVector(sunDirection, 140)
+      shadowPosition.copy(logicalPosition)
+      lastShadowYaw = sim.yaw
+      lastShadowAt = elapsed
+      if (renderer.shadowMap.enabled) renderer.shadowMap.needsUpdate = true
+    }
+  }
+
+  function updateHUD() {
+    const distance = clamp(sim.distance, 0, route.length)
+    element('speed').textContent = String(Math.round(Math.abs(sim.speed) * 3.6))
+    element('gear').textContent = sim.speed < -0.2 ? 'R' : 'D'
+    element('distance').textContent = `${(distance / 1000).toFixed(2)} km`
+    element('remaining').textContent = `${((route.length - distance) / 1000).toFixed(2)} km remaining`
+    element('progress-fill').style.width = `${distance / route.length * 100}%`
+    show('cruise', sim.cruise !== null)
+    show('finish-notice', distance > route.length - 65 && Math.abs(sim.speed) < 3)
+    if (statsVisible) {
+      element('stats').textContent = `${fps.toFixed(0)} FPS · ${renderer.info.render.calls} calls · ${Math.round(renderer.info.render.triangles / 1000)}k tris`
+    }
+  }
+  function syncMenus() {
+    show('menu', !started)
+    show('pause', started && paused)
+    show('hud', started && !paused && hudVisible)
+    show('settings', false)
+    show('controls', false)
+    show('stats', statsVisible)
+    element<HTMLButtonElement>('mute-button').textContent = muted ? '×' : '♪'
+    element<HTMLInputElement>('audio-option').checked = !muted
+  }
+  function setMute(value: boolean) {
+    muted = value
+    audio.setMuted(muted || (started && paused))
+    localStorage.setItem('hai-van-muted', String(muted))
+    element<HTMLButtonElement>('mute-button').textContent = muted ? '×' : '♪'
+    element<HTMLInputElement>('audio-option').checked = !muted
+  }
+  function startDrive() {
+    sim.recover(12)
+    started = true
+    paused = false
+    snapCamera = true
+    keys.clear()
+    audio.start().catch(error => console.warn('Audio activation:', error))
+    audio.setMuted(muted)
+    syncMenus()
+  }
+  function pauseDrive() {
+    paused = true
+    keys.clear()
+    audio.setMuted(true)
+    syncMenus()
+  }
+  function resumeDrive() {
+    paused = false
+    keys.clear()
+    audio.start().catch(error => console.warn('Audio activation:', error))
+    audio.setMuted(muted)
+    syncMenus()
+  }
+  function openOverlay(id: 'settings' | 'controls') {
+    show('menu', false)
+    show('pause', false)
+    show(id, true)
+  }
+  element('start').addEventListener('click', startDrive)
+  element('pause-button').addEventListener('click', pauseDrive)
+  element('mute-button').addEventListener('click', () => setMute(!muted))
+  element('resume').addEventListener('click', resumeDrive)
+  element('restart').addEventListener('click', () => {
+    sim.recover(12)
+    snapCamera = true
+    resumeDrive()
+  })
+  for (const id of ['open-settings', 'pause-settings']) element(id).addEventListener('click', () => openOverlay('settings'))
+  for (const id of ['open-controls', 'pause-controls']) element(id).addEventListener('click', () => openOverlay('controls'))
+  for (const id of ['close-settings', 'close-controls']) element(id).addEventListener('click', syncMenus)
+  document.querySelectorAll<HTMLButtonElement>('[data-quality]').forEach(button => {
+    button.addEventListener('click', () => {
+      const next = button.dataset.quality as Quality
+      if (next !== quality) applyQuality(next)
+    })
+  })
+  element<HTMLInputElement>('audio-option').addEventListener('change', event => setMute(!(event.target as HTMLInputElement).checked))
+  element<HTMLInputElement>('stats-option').addEventListener('change', event => {
+    statsVisible = (event.target as HTMLInputElement).checked
+    show('stats', statsVisible)
+  })
+  const gameKeyCodes = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'KeyC', 'KeyV', 'KeyR', 'KeyH', 'KeyM', 'Escape', 'KeyF'])
+  window.addEventListener('keydown', event => {
+    if (!gameKeyCodes.has(event.code)) return
+    if (event.target instanceof HTMLInputElement) return
+    if (started) event.preventDefault()
+    if (!paused) keys.add(event.code)
+    if (event.repeat) return
+    if (event.code === 'Escape') {
+      if (!element('settings').hidden || !element('controls').hidden) syncMenus()
+      else if (started) paused ? resumeDrive() : pauseDrive()
+      return
+    }
+    if (event.code === 'KeyF') {
+      if (document.fullscreenElement) void document.exitFullscreen().catch(() => {})
+      else void document.documentElement.requestFullscreen().catch(() => {})
+      return
+    }
+    if (event.code === 'KeyM') setMute(!muted)
+    if (!started || paused) return
+    if (event.code === 'KeyC') changeCamera()
+    if (event.code === 'KeyV') sim.toggleCruise()
+    if (event.code === 'KeyR') {
+      const direction = Math.cos(wrapAngle(sim.yaw - route.sample(sim.distance).heading)) < 0 ? -1 : 1
+      sim.recover(sim.distance, direction)
+      snapCamera = true
+    }
+    if (event.code === 'KeyH') {
+      hudVisible = !hudVisible
+      show('hud', hudVisible)
+    }
+  })
+  window.addEventListener('keyup', event => keys.delete(event.code))
+  window.addEventListener('blur', () => keys.clear())
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      keys.clear()
+      accumulator = 0
+    }
+  })
+  renderer.domElement.addEventListener('webglcontextlost', event => {
+    event.preventDefault()
+    paused = true
+    element('error-detail').textContent = 'The graphics context was interrupted. Reload to continue, using Low quality if needed.'
+    show('error', true)
+  })
+
+  function frame(now: number) {
+    const realDt = frameTime ? (now - frameTime) / 1000 : 0
+    const dt = Math.min(realDt, 0.12)
+    frameTime = now
+    elapsed += dt
+    if (started && !paused) {
+      accumulator += dt
+      const input = readInput()
+      while (accumulator >= fixedStep) {
+        sim.step(input, fixedStep)
+        accumulator -= fixedStep
+      }
+    } else {
+      accumulator = 0
+    }
+    updateVehicle(dt)
+    updateCamera(dt)
+    audio.update(started && !paused ? sim.speed : 0, started && !paused ? sim.load : 0, sim.braking, dt)
+    renderer.render(scene, camera)
+    frames++
+    frameWindow += realDt
+    maxFrameMs = Math.max(maxFrameMs, realDt * 1000)
+    if (frameWindow >= 1) {
+      fps = frames / frameWindow
+      completedMaxFrameMs = maxFrameMs
+      frames = 0
+      frameWindow = 0
+      maxFrameMs = 0
+    }
+    if (elapsed - lastHudUpdate > 0.08) {
+      updateHUD()
+      lastHudUpdate = elapsed
+    }
+    requestAnimationFrame(frame)
+  }
+  syncMenus()
+  show('loading', false)
+  requestAnimationFrame(frame)
+
+  // Dev-only inspection hooks for reproducible screenshots and tests.
+  if (import.meta.env.DEV) {
+    const gl = renderer.getContext()
+    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info')
+    const rendererName = debugInfo ? gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
+    Object.assign(window, {
+      __driveDebug: {
+        snapshot: () => ({
+          speed: sim.speed, distance: sim.distance, offset: sim.offset, yaw: sim.yaw,
+          collisions: sim.collisions, camera: cameraMode, quality, started, paused,
+          muted, hudVisible, cruise: sim.cruise, fps, maxFrameMs: completedMaxFrameMs, audio: audio.state,
+          renderer: rendererName, calls: renderer.info.render.calls,
+          triangles: renderer.info.render.triangles, textures: renderer.info.memory.textures,
+          geometries: renderer.info.memory.geometries,
+          cameraClearance: camera.position.y - route.terrainHeight(-camera.position.x, camera.position.z),
+          cameraMountError: camera.position.distanceTo(desiredCamera),
+        }),
+        inspect: (distance: number, mode = 0, direction = 1) => {
+          started = true
+          paused = false
+          sim.recover(distance < 12 ? 12 : distance, direction)
+          changeCamera(mode)
+          syncMenus()
+          updateVehicle(0)
+          updateCamera(0)
+          updateHUD()
+        },
+        setQuality: (next: Quality) => applyQuality(next),
+      },
+    })
+  }
+}
+
+try {
+  main()
+} catch (error) {
+  console.error(error)
+  show('loading', false)
+  element('error-detail').textContent = error instanceof Error ? error.message : String(error)
+  show('error', true)
+}
