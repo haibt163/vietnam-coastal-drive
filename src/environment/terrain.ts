@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Route } from '../route';
 import type { Quality } from '../quality';
+import { southernAuthoredCoastX } from '../geography';
 import { createTerrainMaterials } from './terrain-material';
 
 export interface TerrainTile {
@@ -207,10 +208,16 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
 
   for (let z = startZ; z < endZ; z += TILE) {
     for (let x = startX; x < endX; x += TILE) {
-      const coast = Math.max(route.coastX(z), route.coastX(z + TILE / 2), route.coastX(z + TILE));
-      if (x > coast + 130) continue;
+      // Include every tile that contains land or the road causeway corridor.
+      // A tile fully inside ocean or lagoon away from the road is skipped.
+      const samples: [number, number][] = [
+        [x + TILE / 2, z + TILE / 2], [x + 2, z + 2],
+        [x + TILE - 2, z + 2], [x + 2, z + TILE - 2], [x + TILE - 2, z + TILE - 2],
+      ];
+      const hasLand = samples.some(([sx, sz]) => route.isLand(sx, sz));
       const nearest = route.nearest(x + TILE / 2, z + TILE / 2);
       const distance = Math.hypot(x + TILE / 2 - nearest.point.x, z + TILE / 2 - nearest.point.z);
+      if (!hasLand && distance > TILE * 1.1) continue;
       grid.set(key(x, z), { x, z, resolution: tileResolution(distance, quality) });
     }
   }
@@ -282,7 +289,7 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
         const slope = Math.sqrt(Math.max(0, 1 - ny * ny)) / ny;
         const mottling = noise(x / 26, z / 31) * 0.66 + noise(x / 7 + 18, z / 8) * 0.34;
         const organic = noise(x / 14 + 8, z / 19) * 0.64 + noise(x / 4, z / 4) * 0.36;
-        const coast = route.coastX(z);
+        const shoreDist = route.shoreDistance(x, z);
         const shore = 1 - THREE.MathUtils.smoothstep(y, 2, 9.5);
         let soil = THREE.MathUtils.smoothstep(organic, 0.28, 0.78) * 0.30;
         let litter = 0.58 + organic * 0.32;
@@ -315,7 +322,7 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
         // Macro albedo and shallow occlusion remain baked into vertices on
         // the Low preset, independent of dynamic shadow maps.
         const shade = 0.72 + 0.46 * mottling;
-        const damp = 1 - 0.17 * (1 - THREE.MathUtils.smoothstep(coast - x, 0, 3.5));
+        const damp = 1 - 0.17 * (1 - THREE.MathUtils.smoothstep(shoreDist, 0, 3.5));
         colors.set([shade * damp, (shade + 0.025 * (1 - soil)) * damp, shade * 0.97 * damp], index * 3);
         weights.set([exposed, soil, litter, canopy], index * 4);
       }
@@ -396,7 +403,7 @@ function createRockOutcrops(group: THREE.Group, route: Route, material: THREE.Me
         if (distance < 7.5 + width * 1.5) continue;
         const height = width * (0.35 + random() * 0.46);
         const y = ground.height(p.x, p.z, route.terrainHeight(p.x, p.z));
-        if (y < 2) continue;
+        if (y < 2 || !route.isLand(p.x, p.z)) continue;
         // Keep the long axis along the cut. Local +Z descends towards the road.
         const dip = Math.min(0.94, Math.atan(Math.hypot(gx, gz))) * (0.58 + random() * 0.28);
         transform.position.set(p.x, y - height * 0.58, p.z);
@@ -502,7 +509,7 @@ export function createDistantCity(group: THREE.Group, route: Route) {
   const color = new THREE.Color();
   for (let i = 0; i < city.count; i++) {
     const z = -1350 - random() * 1120;
-    const x = route.coastX(z) - 28 - random() * 155;
+    const x = southernAuthoredCoastX(z) - 28 - random() * 155;
     const tall = random() > 0.8;
     const h = tall ? 30 + random() * 64 : 8 + random() * 17;
     const w = 14 + random() * 21;

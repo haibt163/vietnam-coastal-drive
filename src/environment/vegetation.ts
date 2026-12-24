@@ -379,7 +379,7 @@ export function createVegetation(group: THREE.Group, route: Route, quality: Qual
         const location = route.nearest(p.x, p.z);
         const baseEdge = location.offset > 0 ? route.rightEdge(location.distance) : 4;
         const roadDistance = Math.hypot(p.x - location.point.x, p.z - location.point.z);
-        if (roadDistance < baseEdge + 2.75 || p.x > route.coastX(p.z) - 1.5) continue;
+        if (roadDistance < baseEdge + 2.75 || !route.isLand(p.x, p.z)) continue;
         const y = route.terrainHeight(p.x, p.z);
         if (y < 1.5) continue;
         const slope = Math.hypot(
@@ -412,7 +412,9 @@ export function createVegetation(group: THREE.Group, route: Route, quality: Qual
       const centerX = x0 + BLOCK / 2, centerZ = z0 + BLOCK / 2;
       const nearest = route.nearest(centerX, centerZ);
       const blockDistance = Math.hypot(centerX - nearest.point.x, centerZ - nearest.point.z);
-      if (blockDistance > forestRadius + BLOCK || x0 > Math.max(route.coastX(z0), route.coastX(z0 + BLOCK)) + 10) continue;
+      const blockHasLand = route.isLand(centerX, centerZ) || route.isLand(x0, z0)
+        || route.isLand(x0 + BLOCK, z0) || route.isLand(x0, z0 + BLOCK) || route.isLand(x0 + BLOCK, z0 + BLOCK);
+      if (blockDistance > forestRadius + BLOCK || !blockHasLand) continue;
       // Hash the tile coordinate so switching presets preserves nearby tree
       // positions, orientations and size even when forest coverage expands.
       const scatter = seededRandom(Math.imul(x0 / BLOCK, 73856093) ^ Math.imul(z0 / BLOCK, 19349663) ^ 718);
@@ -422,7 +424,7 @@ export function createVegetation(group: THREE.Group, route: Route, quality: Qual
         for (let col = 0; col < count; col++) {
           const x = x0 + (col + scatter()) * BLOCK / count;
           const z = z0 + (row + scatter()) * BLOCK / count;
-          if (x > route.coastX(z) - 2) continue;
+          if (!route.isLand(x, z)) continue;
           const p = route.nearest(x, z);
           const dist = Math.hypot(x - p.point.x, z - p.point.z);
           const roadEdge = p.offset > 0 ? route.rightEdge(p.distance) : 4;
@@ -465,7 +467,7 @@ export function createVegetation(group: THREE.Group, route: Route, quality: Qual
               const closest = route.nearest(px, pz);
               const gap = Math.hypot(px - closest.point.x, pz - closest.point.z);
               if (gap < (closest.offset > 0 ? route.rightEdge(closest.distance) : 4) + 4.3
-                || px > route.coastX(pz) - 2) continue;
+                || !route.isLand(px, pz)) continue;
               const ground = route.terrainHeight(px, pz);
               if (ground < 2) continue;
               const under = scatter() < .53 ? 'shrub' : scatter() < .68 ? 'fern' : 'grass';

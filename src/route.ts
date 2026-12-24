@@ -1,4 +1,5 @@
 import { CatmullRomCurve3, Vector3 } from 'three'
+import { shoreDistance, waterKindAt } from './geography'
 
 export interface RoutePoint {
   x: number
@@ -248,6 +249,16 @@ export class Route {
   private readonly extensionZ: number[]
   private readonly extensionDistance: number[]
   private readonly extensionLength: number
+  private readonly coarseCells = new Map<string, number[]>()
+  private readonly coarseCellSize = 192
+  private readonly fieldPoints: number[] = []
+  private readonly fieldShore: number[] = []
+  private readonly fieldSeaward: number[] = []
+  private readonly fieldCells = new Map<string, number[]>()
+  private readonly fieldCellSize = 256
+  private readonly fieldGrid: number[] = []
+  private readonly gridCells = new Map<string, number[]>()
+  private static readonly GRID_CELL = 64
 
   constructor() {
     this.prefixCurve = new CatmullRomCurve3(prefixControls.map(([x, z]) => new Vector3(x, 0, z)), false, 'centripetal')
@@ -329,6 +340,58 @@ export class Route {
         }
       }
     }
+    // Complete coarse segment index for exact nearest-road queries beyond the
+    // 104 m local-cell guarantee.
+    for (let i = 0; i < count; i++) {
+      const a = this.points[i], b = this.points[i + 1]
+      const x0 = Math.floor(Math.min(a.x, b.x) / this.coarseCellSize)
+      const x1 = Math.floor(Math.max(a.x, b.x) / this.coarseCellSize)
+      const z0 = Math.floor(Math.min(a.z, b.z) / this.coarseCellSize)
+      const z1 = Math.floor(Math.max(a.z, b.z) / this.coarseCellSize)
+      for (let cz = z0; cz <= z1; cz++) {
+        for (let cx = x0; cx <= x1; cx++) {
+          const key = `${cx},${cz}`
+          const values = this.coarseCells.get(key)
+          if (values) values.push(i)
+          else this.coarseCells.set(key, [i])
+        }
+      }
+    }
+    // Smooth coarse road-elevation field used by the 2D natural terrain.
+    // Storing one sample every 32 m keeps the field continuous across
+    // switchbacks where two branches carry different elevations.
+    for (let i = 0; i < this.points.length; i += 16) {
+      const p = this.points[i]
+      const id = this.fieldPoints.length
+      this.fieldPoints.push(i)
+      this.fieldShore.push(shoreDistance(p.x, p.z))
+      const normalX = Math.cos(p.heading), normalZ = -Math.sin(p.heading)
+      this.fieldSeaward.push(shoreDistance(p.x + normalX * 55, p.z + normalZ * 55)
+        < shoreDistance(p.x - normalX * 55, p.z - normalZ * 55) ? 1 : -1)
+      const key = `${Math.floor(p.x / this.fieldCellSize)},${Math.floor(p.z / this.fieldCellSize)}`
+      const values = this.fieldCells.get(key)
+      if (values) values.push(id)
+      else this.fieldCells.set(key, [id])
+    }
+    // Dense 4 m station grid for the global distance-kernel terrain field.
+    for (let i = 0; i < this.points.length; i += 2) {
+      this.fieldGrid.push(i)
+      const p = this.points[i]
+      const key = `${Math.floor(p.x / Route.GRID_CELL)},${Math.floor(p.z / Route.GRID_CELL)}`
+      const values = this.gridCells.get(key)
+      if (values) values.push(i)
+      else this.gridCells.set(key, [i])
+    }
+  }
+
+  private hasFieldNeighborhood(x: number, z: number) {
+    const cx = Math.floor(x / this.fieldCellSize), cz = Math.floor(z / this.fieldCellSize)
+    for (let dz = -2; dz <= 2; dz++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        if (this.fieldCells.has((cx + dx) + ',' + (cz + dz))) return true
+      }
+    }
+    return false
   }
 
   sample(distance: number): RoutePoint {
@@ -351,15 +414,54 @@ export class Route {
 
   at(distance: number, offset = 0): Vector3 {
     const point = this.sample(distance)
+    // The accepted first 3 km keeps the exact M02 heading-normal cross
+    // sections. Beyond the old endpoint the normal eases to the rendered
+    // polyline segment so tight extension hairpins stay undistorted.
+    let normalX = Math.cos(point.heading), normalZ = -Math.sin(point.heading)
+    if (distance > 3000) {
+      const index = Math.floor(clamp(distance, 0, this.length) / this.step)
+      const a = this.points[Math.min(index, this.points.length - 2)]
+      const b = this.points[Math.min(index + 1, this.points.length - 1)]
+      const dx = b.x - a.x, dz = b.z - a.z
+      const length = Math.hypot(dx, dz) || 1
+      const blend = smoothstep(3000, 3250, distance)
+      normalX = lerp(normalX, dz / length, blend)
+      normalZ = lerp(normalZ, -dx / length, blend)
+      const lengthNow = Math.hypot(normalX, normalZ) || 1
+      normalX /= lengthNow
+      normalZ /= lengthNow
+    }
     return new Vector3(
-      point.x + Math.cos(point.heading) * offset,
+      point.x + normalX * offset,
       point.y + 0.04 - Math.abs(offset) * 0.01,
-      point.z - Math.sin(point.heading) * offset,
+      point.z + normalZ * offset,
     )
   }
 
   nearest(x: number, z: number): RoadLocation {
-    return this.findNearest(x, z, this.cells.get(`${Math.floor(x / cellSize)},${Math.floor(z / cellSize)}`))
+    const key = `${Math.floor(x / cellSize)},${Math.floor(z / cellSize)}`
+    const local = this.cells.get(key)
+    if (local) {
+      const location = this.findNearest(x, z, local)
+      const radius = Math.hypot(x - location.point.x, z - location.point.z)
+      // Every route sample within 104 m of this point is guaranteed to be in
+      // the local cell list, so a result inside 95 m is already exact.
+      if (radius <= 95) return location
+    }
+    return this.findNearestCoarse(x, z)
+  }
+
+  private makeLocation(x: number, z: number, bestIndex: number): RoadLocation {
+    const distance = bestIndex * this.step
+    const point = this.sample(distance)
+    // Offset uses the exact interpolated segment normal, not the blended
+    // heading, so sharp bends preserve true perpendicular distance.
+    const a = this.points[Math.floor(bestIndex)]
+    const b = this.points[Math.min(this.points.length - 1, Math.floor(bestIndex) + 1)]
+    const dx = b.x - a.x, dz = b.z - a.z
+    const length = Math.hypot(dx, dz) || 1
+    const offset = ((x - point.x) * dz - (z - point.z) * dx) / length
+    return { distance, offset, point }
   }
 
   private findNearest(x: number, z: number, candidates?: number[]): RoadLocation {
@@ -381,81 +483,127 @@ export class Route {
         bestIndex = i + t
       }
     }
-    const distance = bestIndex * this.step
-    const point = this.sample(distance)
-    const offset = (x - point.x) * Math.cos(point.heading) - (z - point.z) * Math.sin(point.heading)
-    return { distance, offset, point }
+    return this.makeLocation(x, z, bestIndex)
   }
 
-  // Parameter-space coastal reference points derived from the surveyed
-  // alignment. The southern bay lies east of the climb; beyond the watershed
-  // (z > 5,400 m) the ground falls west towards Lăng Cô Bay and its lagoon.
-  private routeXAtZ(z: number): number {
-    let bestX = this.points[0].x
-    let bestErr = Infinity
-    const stride = 10
-    for (let i = 0; i < this.points.length; i += stride) {
-      const p = this.points[i]
-      const next = this.points[Math.min(this.points.length - 1, i + stride)]
-      if (z >= Math.min(p.z, next.z) && z <= Math.max(p.z, next.z)) {
-        const t = clamp((z - p.z) / Math.max(0.01, next.z - p.z), 0, 1)
-        return lerp(p.x, next.x, t)
+  // Exact nearest-segment lookup outside the dense local-cell guarantee.
+  // Expanding square rings stop once the best hit is closer than any
+  // unvisited cell can be. Hairpins and stacked bends remain unambiguous
+  // because every segment within reach is tested.
+  private findNearestCoarse(x: number, z: number): RoadLocation {
+    const size = this.coarseCellSize
+    const cx = Math.floor(x / size), cz = Math.floor(z / size)
+    const local = Math.min(x - cx * size, (cx + 1) * size - x, z - cz * size, (cz + 1) * size - z)
+    let best = Infinity
+    let bestIndex = 0
+    let found = false
+    const limit = 40
+    for (let ring = 0; ring <= limit; ring++) {
+      for (let dz = -ring; dz <= ring; dz++) {
+        for (let dx = -ring; dx <= ring; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dz)) !== ring) continue
+          const list = this.coarseCells.get((cx + dx) + ',' + (cz + dz))
+          if (!list) continue
+          for (let k = 0; k < list.length; k++) {
+            const i = list[k]
+            const a = this.points[i], b = this.points[i + 1]
+            const sx = b.x - a.x, sz = b.z - a.z
+            const t = clamp(((x - a.x) * sx + (z - a.z) * sz) / (sx * sx + sz * sz), 0, 1)
+            const ex = x - a.x - sx * t, ez = z - a.z - sz * t
+            const d2 = ex * ex + ez * ez
+            if (d2 < best) {
+              best = d2
+              bestIndex = i + t
+              found = true
+            }
+          }
+        }
       }
-      const err = Math.abs(p.z - z)
-      if (err < bestErr) { bestErr = err; bestX = p.x }
+      if (found) {
+        const safe = local + ring * size
+        if (best <= safe * safe) break
+      }
     }
-    return bestX
-  }
-
-  // Smooth, route-relative coast reference: the southern Đà Nẵng Bay shore
-  // is east of the climb, with the Lăng Cô lagoon shore west of the descent.
-  coastX(z: number): number {
-    const ridge = this.routeXAtZ(z)
-    if (z > 5400) {
-      const west = this.westCoastX(z)
-      if (west !== null) return west
+    if (!found) {
+      // Far outside the loaded terrain: seed from the coarse road field then
+      // refine the surrounding station window.
+      let coarseBest = Infinity
+      let seed = 0
+      for (let k = 0; k < this.fieldPoints.length; k++) {
+        const p = this.points[this.fieldPoints[k]]
+        const d2 = (x - p.x) ** 2 + (z - p.z) ** 2
+        if (d2 < coarseBest) { coarseBest = d2; seed = this.fieldPoints[k] }
+      }
+      const count = this.points.length - 1
+      const from = Math.max(0, seed - 48), to = Math.min(count - 1, seed + 48)
+      for (let i = from; i <= to; i++) {
+        const a = this.points[i], b = this.points[i + 1]
+        const sx = b.x - a.x, sz = b.z - a.z
+        const t = clamp(((x - a.x) * sx + (z - a.z) * sz) / (sx * sx + sz * sz), 0, 1)
+        const ex = x - a.x - sx * t, ez = z - a.z - sz * t
+        const d2 = ex * ex + ez * ez
+        if (d2 < best) { best = d2; bestIndex = i + t; found = true }
+      }
     }
-    return Math.max(95 - 0.018 * z + 34 * Math.sin(z / 260), ridge + 48)
-  }
-
-  westCoastX(z: number): number | null {
-    if (z < 5400) return null
-    const ridge = this.routeXAtZ(z)
-    // The lagoon lies west of the winding descent, with an irregular shore.
-    return Math.min(ridge - 155 - 36 * Math.sin(z / 310), -2600 - 180 * Math.sin(z / 520))
+    return this.makeLocation(x, z, bestIndex)
   }
 
   elevationAt(s: number) {
     return routeElevation(clamp(s, 0, this.length))
   }
 
-  // Reference point at a given northing along the surveyed alignment.
-  // A monotonic binary search is invalid on the winding mountain road, so the
-  // nearest point in plan is used and its local gradient sets the cross-slope.
-  private atNorthing(z: number) {
-    let best = this.points[0]
-    let bestDistance = Infinity
-    for (let i = 0; i < this.points.length; i += 10) {
-      const p = this.points[i]
-      const distance = Math.abs(p.z - z)
-      if (distance < bestDistance) {
-        bestDistance = distance
-        best = p
-      }
-    }
-    return { x: best.x, y: best.y, heading: best.heading }
+  // True 2D map classification. Southern bay, Lăng Cô bay and Đầm Lập An
+  // are real coastline polygons, not a function of z.
+  waterKind(x: number, z: number) {
+    return waterKindAt(x, z)
   }
 
-  terrainHeight(x: number, z: number): number {
-    const crossSection = this.atNorthing(z)
-    const coast = this.coastX(z)
+  isLand(x: number, z: number) {
+    return waterKindAt(x, z) === 'land'
+  }
+
+  shoreDistance(x: number, z: number) {
+    return shoreDistance(x, z)
+  }
+
+  // ---- Accepted M02 southern terrain (z <= 3.35 km) -----------------------
+  // Kept verbatim in behaviour so the Owner-accepted first 3 km keeps its
+  // alignment, cuts, sea slope and driving view. It is cross-faded into the
+  // full-route 2D model between z = 3.35 km and 4.75 km.
+  private legacyAtNorthing(z: number) {
+    const points = this.points
+    let lo = 0
+    let hi = points.length - 1
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1
+      if (points[mid].z < z) lo = mid
+      else hi = mid
+    }
+    const a = points[lo]
+    const b = points[hi]
+    const t = clamp((z - a.z) / Math.max(0.01, b.z - a.z), 0, 1)
+    return { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), heading: lerp(a.heading, b.heading, t) }
+  }
+
+  private legacyCoastX(z: number): number {
+    const point = this.legacyAtNorthing(z)
+    return Math.max(95 - 0.018 * z + 34 * Math.sin(z / 260), point.x + 48)
+  }
+
+  private legacyTerrainHeight(x: number, z: number): number {
+    const crossSection = this.legacyAtNorthing(z)
+    const coast = Math.max(95 - 0.018 * z + 34 * Math.sin(z / 260), crossSection.x + 48)
     const detail = 3.3 * Math.sin(x / 42 + z / 57) + 1.7 * Math.sin(z / 21 - x / 29)
     const upland = Math.max(0, crossSection.x - x)
-    const seaFraction = clamp((x - crossSection.x) / (Math.max(1, coast - crossSection.x)), 0, 1)
-    const baseHeight = crossSection.y
-    // Warped, interlocking spurs descend towards the sea, with narrower
-    // drainage gullies incised along their folds. Keep broad relief well
-    // outside the graded road corridor.
+    const seaFraction = clamp((x - crossSection.x) / Math.max(1, coast - crossSection.x), 0, 1)
+    // Preserve the accepted M02 lookout spur at the old 3 km endpoint.
+    const end = this.points[Math.min(1500, this.points.length - 1)]
+    const endForward = (x - end.x) * Math.sin(end.heading) + (z - end.z) * Math.cos(end.heading)
+    const endSide = (x - end.x) * Math.cos(end.heading) - (z - end.z) * Math.sin(end.heading)
+    const endDescent = Math.min(crossSection.y * 0.84, Math.max(0, endForward - 4) * 1.42)
+      * smoothstep(4, 11, endForward) * (1 - smoothstep(32, 155, Math.abs(endSide)))
+      * smoothstep(end.z - 105, end.z - 18, z)
+    const baseHeight = crossSection.y * (1 - 0.88 * smoothstep(0, -550, z)) - endDescent
     const ridge = 0.38 + 0.15 * Math.sin(z / 220 + x / 420)
       + 0.09 * Math.sin(z / 85 - x / 130)
     const fold = z / 57 + x / 160 + 1.25 * Math.sin(z / 210 - x / 130)
@@ -480,23 +628,14 @@ export class Route {
     const radius = Math.hypot(x - point.x, z - point.z)
     const edge = offset > 0 ? this.rightEdge(distance) + 1.6 : 6.6
     const beyond = Math.max(0, Math.abs(offset) - edge)
-    const seawardSlope = clamp(point.y / Math.max(35, this.coastX(point.z) - point.x)
+    const seawardSlope = clamp(point.y / Math.max(35, this.legacyCoastX(point.z) - point.x)
       / Math.max(0.48, Math.cos(point.heading)), 0.12, 1.3)
-    // Roadside cuts are interrupted by spurs of exposed weathered rock.
-    // Relief starts beyond the drainage/shoulder, leaving the pavement
-    // cross-section and the existing retaining-wall footprint intact.
-    // Roadside cuts recur in irregular bands along the full alignment,
-    // separated by open sky, spurs and drainage gaps. Deterministic noise
-    // keeps the accepted Milestone 02 cuts and adds new cliff sections.
-    const cutWindow = smoothstep(390, 470, distance) * (1 - smoothstep(600, 700, distance))
-      + smoothstep(940, 1030, distance) * (1 - smoothstep(1190, 1280, distance))
-      + smoothstep(1400, 1490, distance) * (1 - smoothstep(1650, 1780, distance))
-      + smoothstep(2150, 2260, distance) * (1 - smoothstep(2440, 2550, distance))
-      + 0.9 * smoothstep(5100, 5400, distance) * (1 - smoothstep(5800, 6100, distance))
-      + 0.85 * smoothstep(7050, 7350, distance) * (1 - smoothstep(7650, 7950, distance))
-      + 0.8 * smoothstep(12300, 12600, distance) * (1 - smoothstep(13100, 13400, distance))
-      + 0.75 * smoothstep(17200, 17500, distance) * (1 - smoothstep(17900, 18200, distance))
-    const cutPatch = clamp(cutWindow * (0.55 + 0.65 * noise(distance / 410, 4.7)), 0, 1)
+    const cutPatch = Math.max(
+      smoothstep(400, 470, distance) * (1 - smoothstep(580, 690, distance)),
+      smoothstep(960, 1040, distance) * (1 - smoothstep(1170, 1240, distance)),
+      smoothstep(1410, 1480, distance) * (1 - smoothstep(1630, 1760, distance)),
+      smoothstep(2180, 2280, distance) * (1 - smoothstep(2420, 2520, distance)),
+    )
     const cutToe = 3.1 + 1.15 * Math.sin(distance / 14) + 0.50 * Math.sin(distance / 4.7)
     const fractures = 1.55 * Math.sin(distance / 5.8 + beyond / 4.7 + Math.sin(distance / 13))
       + 0.84 * Math.sin(distance / 2.3 - beyond / 2.8)
@@ -508,12 +647,163 @@ export class Route {
     const drainClearance = offset < 0
       ? 0.24 * smoothstep(4.15, 5.40, -offset) * (1 - smoothstep(6.3, 8.5, -offset))
       : 0
-    const lookoutDrop = 0
+    const lookoutDrop = distance >= 3000 - 0.1 && distance <= 3000 + 0.1 ? endDescent : 0
     const local = point.y - 0.24 + beyond * (offset > 0 ? -seawardSlope : 0.65)
       + detail * smoothstep(7, 28, beyond) * 0.25
       + cutHeight + roughness * smoothstep(4, 21, beyond) * (offset < 0 ? 0.8 : 0.4)
       - drainClearance - lookoutDrop
     return lerp(local, natural, smoothstep(edge + 5, 72, radius))
+  }
+
+  // ---- Full-route 2D terrain field ----------------------------------------
+  // A cross-section belongs to one road branch: cut bank and hillside on the
+  // uphill (left) side, falling ground toward the real shoreline on the right.
+  private branchHeight(x: number, z: number, point: RoutePoint, station: number, offset: number,
+    radius: number, kind: 'land' | 'ocean' | 'lagoon', shore: number) {
+    // Smooth side transition over 10 m around the tangent line. A hard sign
+    // flip at offset = 0 would create a false cliff along the extension of
+    // another road branch's tangent when its kernel weight is still nonzero.
+    const side = smoothstep(-5, 5, offset)
+    const edgeUphill = 6.6
+    const edgeSeaward = this.rightEdge(station) + 1.6
+    const edge = lerp(edgeUphill, edgeSeaward, side)
+    const beyondUphill = Math.max(0, radius - edgeUphill)
+    const beyondSeaward = Math.max(0, radius - edgeSeaward)
+    const fieldIndex = clamp(Math.round(station / (this.step * 16)), 0, this.fieldShore.length - 1)
+    const shoreAtRoad = Math.max(24, this.fieldShore[fieldIndex])
+    const seawardSlope = clamp(point.y / shoreAtRoad
+      / Math.max(0.48, Math.cos(point.heading)), 0.12, 1.3)
+    const detail = 3.3 * Math.sin(x / 42 + z / 57) + 1.7 * Math.sin(z / 21 - x / 29)
+    const roughness = 2.2 * Math.sin(x / 9 + z / 13)
+      + 1.1 * Math.sin(x / 3.7 - z / 6.1 + Math.sin(z / 12))
+    const fold = z / 57 + x / 160 + 1.25 * Math.sin(z / 210 - x / 130)
+    const ravine = 23 * Math.pow(Math.max(0, Math.cos(fold)), 6)
+      + 9 * Math.pow(Math.max(0, Math.cos(z / 27 + x / 115 + Math.sin(z / 93))), 5)
+    // Near-road engineered cross-section.
+    const cutWindow = smoothstep(390, 470, station) * (1 - smoothstep(600, 700, station))
+      + smoothstep(940, 1030, station) * (1 - smoothstep(1190, 1280, station))
+      + smoothstep(1400, 1490, station) * (1 - smoothstep(1650, 1780, station))
+      + smoothstep(2150, 2260, station) * (1 - smoothstep(2440, 2550, station))
+      + 0.9 * smoothstep(5100, 5400, station) * (1 - smoothstep(5800, 6100, station))
+      + 0.85 * smoothstep(7050, 7350, station) * (1 - smoothstep(7650, 7950, station))
+      + 0.8 * smoothstep(8300, 8600, station) * (1 - smoothstep(8950, 9250, station))
+      + 1.0 * smoothstep(9600, 9900, station) * (1 - smoothstep(10400, 10800, station))
+      + 0.85 * smoothstep(11300, 11600, station) * (1 - smoothstep(12100, 12500, station))
+      + 0.8 * smoothstep(12300, 12600, station) * (1 - smoothstep(13100, 13400, station))
+      + 0.8 * smoothstep(14300, 14600, station) * (1 - smoothstep(15200, 15500, station))
+      + 0.7 * smoothstep(16200, 16500, station) * (1 - smoothstep(17000, 17300, station))
+      + 0.75 * smoothstep(17200, 17500, station) * (1 - smoothstep(17900, 18200, station))
+    const cutPatch = clamp(cutWindow * (0.55 + 0.65 * noise(station / 410, 4.7)), 0, 1)
+    const cutToe = 3.1 + 1.15 * Math.sin(station / 14) + 0.50 * Math.sin(station / 4.7)
+    const fractures = 1.55 * Math.sin(station / 5.8 + beyondUphill / 4.7 + Math.sin(station / 13))
+      + 0.84 * Math.sin(station / 2.3 - beyondUphill / 2.8)
+    const cutHeight = cutPatch * (6.5 + 2.5 * Math.sin(station / 19) + Math.sin(station / 6.4) + fractures)
+      * smoothstep(cutToe, cutToe + 4.7 + 2.0 * Math.sin(station / 11) ** 2, beyondUphill)
+      * (1 - 0.70 * smoothstep(9, 27, beyondUphill))
+    const drainClearance = 0.24 * smoothstep(4.15, 5.40, -offset) * (1 - smoothstep(6.3, 8.5, -offset))
+    const nearUphill = point.y - 0.28 + beyondUphill * 0.65
+      + detail * smoothstep(7, 28, beyondUphill) * 0.25
+      + cutHeight + roughness * smoothstep(4, 21, beyondUphill) * 0.8
+      - drainClearance
+    const nearSeaward = point.y - 0.28 - beyondSeaward * seawardSlope
+      + detail * smoothstep(7, 28, beyondSeaward) * 0.25
+      + roughness * smoothstep(4, 21, beyondSeaward) * 0.4
+    const near = lerp(nearUphill, nearSeaward, side)
+    // Natural extension of this branch's cross-section to the horizon.
+    let far: number
+    if (kind !== 'land') {
+      const depth = Math.min(shore, kind === 'lagoon' ? 42 : 64)
+      const shelf = kind === 'lagoon' ? 0.085 : 0.22
+      far = -0.12 - depth * shelf - 0.25 * Math.sin(x / 37 + z / 29) * smoothstep(8, 40, shore)
+    } else {
+      const fromRoad = Math.max(0, radius - 36)
+      const fallback = 0.25 + Math.max(0, point.y - 0.25) * Math.exp(-fromRoad / 520)
+      const ratio = clamp(shore / shoreAtRoad, 0, 1)
+      const coastRatio = 0.25 + Math.max(0, point.y - 0.25) * Math.pow(ratio, 0.92)
+      const useRatio = 1 - smoothstep(300, 383, shoreAtRoad)
+      const relief = (detail * 0.45 + roughness * 0.8 - ravine * 0.19)
+        * Math.sin(clamp(ratio, 0, 1) * Math.PI) * smoothstep(8, 36, radius)
+        + detail * 0.35 * smoothstep(20, 120, radius)
+      const farSeaward = Math.max(0.12, lerp(fallback, coastRatio, useRatio) + relief)
+      const upland = Math.max(0, radius - 10)
+      const ridge = 0.38 + 0.15 * Math.sin(z / 220 + x / 420) + 0.09 * Math.sin(z / 85 - x / 130)
+      const farUphill = point.y - 0.24 + upland * ridge
+        + 55 * Math.sin(upland / 195) * smoothstep(12, 155, upland)
+        + detail * smoothstep(12, 48, upland)
+        + 30 * Math.sin(z / 260 + x / 175) * smoothstep(65, 270, upland)
+        + (roughness - ravine) * smoothstep(24, 140, upland)
+      far = lerp(farUphill, farSeaward, side)
+    }
+    // In water the causeway/embankment falls to the waterline just past the
+    // shoulder; on land the cut/hill blends over the original 72 m band.
+    const blendStart = kind === 'land' ? edge + 5 : edge + 1.0
+    const blendEnd = kind === 'land' ? 72 : edge + 14
+    return lerp(near, far, smoothstep(blendStart, blendEnd, radius))
+  }
+
+  private geoTerrainHeight(x: number, z: number): number {
+    const kind = waterKindAt(x, z)
+    const shore = shoreDistance(x, z)
+    const candidates = this.cells.get(`${Math.floor(x / cellSize)},${Math.floor(z / cellSize)}`)
+    let location: RoadLocation
+    let nearestRadius: number
+    if (candidates) {
+      location = this.findNearest(x, z, candidates)
+      nearestRadius = Math.hypot(x - location.point.x, z - location.point.z)
+      if (nearestRadius > 95) {
+        location = this.findNearestCoarse(x, z)
+        nearestRadius = Math.hypot(x - location.point.x, z - location.point.z)
+      }
+    } else {
+      location = this.findNearestCoarse(x, z)
+      nearestRadius = Math.hypot(x - location.point.x, z - location.point.z)
+    }
+    // Pure distance-kernel road field over a fixed 4 m station grid. Every
+    // nearby arc contributes in proportion to exp(-(r/sigma)^2) with sigma
+    // growing with distance from the pavement. Because the kernel depends
+    // only on absolute distance, the result is continuous everywhere:
+    // stacked hairpin bends join on their medial line instead of stepping.
+    const sigma = 2.2 + smoothstep(6.5, 13, nearestRadius) * 4.3 + smoothstep(18, 80, nearestRadius) * 5
+      + nearestRadius * 0.45
+    const reach = sigma * 3.6
+    let sumW = 0, sumH = 0
+    const span = nearestRadius + reach
+    const cell = Route.GRID_CELL
+    const cx0 = Math.floor((x - span) / cell), cx1 = Math.floor((x + span) / cell)
+    const cz0 = Math.floor((z - span) / cell), cz1 = Math.floor((z + span) / cell)
+    for (let cz = cz0; cz <= cz1; cz++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const list = this.gridCells.get(cx + ',' + cz)
+        if (!list) continue
+        for (let k = 0; k < list.length; k++) {
+          const i = list[k]
+          const p = this.points[i]
+          const dx = x - p.x, dz = z - p.z
+          if (Math.abs(dx) > span || Math.abs(dz) > span) continue
+          const r = Math.hypot(dx, dz)
+          if (r - nearestRadius > reach) continue
+          const offset = dx * Math.cos(p.heading) - dz * Math.sin(p.heading)
+          const height = this.branchHeight(x, z, p, i * this.step, offset, r, kind, shore)
+          const weight = Math.exp(-(((r / sigma) ** 2)))
+          sumH += height * weight
+          sumW += weight
+        }
+      }
+    }
+    const nearestHeight = this.branchHeight(x, z, location.point, location.distance, location.offset, nearestRadius, kind, shore)
+    if (sumW <= 0) return nearestHeight
+    // Within the pavement and immediate shoulder the nearest cross-section
+    // is unambiguous; anchor the smooth kernel field to it so the road can
+    // never float above or sink into the terrain on tight bends.
+    const nearestEdge = lerp(6.6, this.rightEdge(location.distance) + 1.6, smoothstep(-5, 5, location.offset))
+    const anchor = 1 - smoothstep(nearestEdge + 0.35, nearestEdge + 2.6, nearestRadius)
+    return lerp(sumH / sumW, nearestHeight, anchor)
+  }
+
+  terrainHeight(x: number, z: number): number {
+    if (z <= 3350) return this.legacyTerrainHeight(x, z)
+    if (z >= 4750) return this.geoTerrainHeight(x, z)
+    return lerp(this.legacyTerrainHeight(x, z), this.geoTerrainHeight(x, z), smoothstep(3350, 4750, z))
   }
 }
 

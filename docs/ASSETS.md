@@ -1,5 +1,11 @@
 # Asset provenance and attribution
 
+## Milestone 03 geography data
+
+- **OpenStreetMap coastline and water extract** — `research-coast-water.json`, queried 2026-12-24 through the `maps.mail.ru` Overpass mirror. Source data © OpenStreetMap contributors, licensed under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). Ways used at runtime: QL.1 alignment provenance and coastline ways `479491774`, `1185556453`, `139984141`; Đầm Lập An lagoon way `139993850`; Hòn Sơn Chà island way `118908747`. Transformation: OSM lon/lat → game logical metres by the affine fit recorded in `tools/build-geography.mjs` (fit to `research-extension-final.json`, mean control residual 0.038 m); polylines simplified with Ramer–Douglas–Peucker (3.5 m coast, 5 m lagoon, 16 m island) and rounded to 0.01 m. Compromises: the accepted M02 authored southern bay coast is kept until z = 2,950 m and joined to the OSM coast near z = 3.74 km; the final road corridor through the mapped lagoon edge is kept as a dry causeway. Not surveyed accuracy. The rendered polygons are checked in as `src/geography-data.ts`; the ODbL database extract is preserved in `research-coast-water.json` and attributed in UI/docs.
+- **SRTM 30 m elevation samples** — `research-srtm-samples.json` / `research-srtm-samples-response.json`, retrieved through OpenTopoData; NASA/USGS SRTM data are public domain. Used only for the route's resampled ascending/descending profile, not as a raster asset. Sampling/smoothing caveats are documented in `docs/RESEARCH.md`.
+- **OpenStreetMap landmarks and railway** — `research-landmarks.json`, `research-rail.json` (ODbL 1.0, © OpenStreetMap contributors), used as reference positions for Hải Vân Quan and Lăng Cô identity.
+
 ## Milestone 02 register
 
 The 15 locally packaged derivatives total 4,384,234 bytes (4.18 MiB). All external source maps come from individually identified [Poly Haven CC0 assets](https://polyhaven.com/license). The game loads them from the same local server. The sizes below describe compressed files on disk, excluding GPU mipmaps, generated textures, code, and review evidence.
@@ -42,4 +48,4 @@ All scenery, vehicle geometry, textures, signs, water, sky, audio and interface 
 
 The dependency lockfile records exact resolved versions and transitive dependencies. Third-party package license notices remain distributed with their packages.
 
-Strada and real-world geography references are documented in [RESEARCH.md](RESEARCH.md). They inform engineering and art direction. No Strada-authored code or assets, OSM data or elevation rasters are imported.
+Strada and real-world geography references are documented in [RESEARCH.md](RESEARCH.md). They inform engineering and art direction. No Strada-authored code or assets are used. Milestone 01/02 did not import OSM geometry; Milestone 03 imports only the OSM-derived 2D polygons and sampled elevation profile described in its register above (no map raster tiles are bundled).

@@ -23,7 +23,7 @@ export function createEnvironment(scene: THREE.Object3D, route: Route, quality: 
   const boats = createBoats(group, route, quality);
   let lastX = Infinity;
   let lastZ = Infinity;
-  const terrainDistance = quality === 'low' ? 4600 : quality === 'medium' ? 6900 : 8200;
+  const terrainDistance = quality === 'low' ? 4200 : quality === 'medium' ? 6400 : 7800;
 
   return {
     update(time, position) {
@@ -48,7 +48,7 @@ export function createEnvironment(scene: THREE.Object3D, route: Route, quality: 
       const geometries = new Set<THREE.BufferGeometry>(vegetation.geometries);
       const materials = new Set<THREE.Material>(vegetation.materials);
       const textures = new Set<THREE.Texture>();
-      textures.add(water.uniforms.uCoast.value);
+      textures.add(water.uniforms.uWaterMap.value);
       textures.add(water.uniforms.uWaves.value);
       for (const material of vegetation.materials) if (material.map) textures.add(material.map);
       group.traverse(object => {
