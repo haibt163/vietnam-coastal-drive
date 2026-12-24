@@ -1,0 +1,51 @@
+[
+  {
+    "condition": "low",
+    "fps": 58.63246439576913,
+    "calls": 424,
+    "triangles": 734454,
+    "renderer": "ANGLE (Intel, Intel(R) HD Graphics 4000 (0x00000166) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  {
+    "condition": "medium",
+    "fps": 13.3802467912186,
+    "calls": 489,
+    "triangles": 2214923,
+    "renderer": "ANGLE (Intel, Intel(R) HD Graphics 4000 (0x00000166) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  {
+    "condition": "noShadows",
+    "fps": 13.085969852575783,
+    "calls": 489,
+    "triangles": 2214923,
+    "renderer": "ANGLE (Intel, Intel(R) HD Graphics 4000 (0x00000166) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  {
+    "condition": "noAlphaTest",
+    "fps": 19.878081102570913,
+    "calls": 489,
+    "triangles": 2214923,
+    "renderer": "ANGLE (Intel, Intel(R) HD Graphics 4000 (0x00000166) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  {
+    "condition": "farGeometry",
+    "fps": 16.27798817354328,
+    "calls": 489,
+    "triangles": 1953791,
+    "renderer": "ANGLE (Intel, Intel(R) HD Graphics 4000 (0x00000166) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  {
+    "condition": "lowForest",
+    "fps": 39.810110768718246,
+    "calls": 470,
+    "triangles": 1041839,
+    "renderer": "ANGLE (Intel, Intel(R) HD Graphics 4000 (0x00000166) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  {
+    "condition": "lowTerrain",
+    "fps": 13.492129591071874,
+    "calls": 489,
+    "triangles": 2190347,
+    "renderer": "ANGLE (Intel, Intel(R) HD Graphics 4000 (0x00000166) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  }
+]

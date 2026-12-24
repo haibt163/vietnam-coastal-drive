@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hải Vân · Milestone 02 visual review</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0 auto;padding:clamp(12px,2vw,32px);max-width:1350px;background:#102123;color:#f1f6ee;font:16px/1.5 "Segoe UI",sans-serif}
+  header,nav,footer{display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+  header{justify-content:space-between}
+  h1{font:normal clamp(23px,3.1vw,39px) Georgia,serif;margin:0}
+  a{color:#9ce2ca}
+  nav{margin:16px 0}
+  select{display:block;font:inherit;background:#1e383b;border:1px solid #496566;color:inherit;padding:6px 14px;border-radius:6px}
+  label{font-size:14px;color:#b5d2cc}
+  figure{position:relative;margin:0;aspect-ratio:16/9;background:#203336;overflow:hidden}
+  img{position:absolute;width:100%;height:100%;object-fit:contain}
+  #before{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+  figure::after{content:"";position:absolute;left:var(--split);height:100%;border-left:2px solid white;pointer-events:none}
+  input{accent-color:#96dbc4;flex:1;min-width:50px}
+  footer{margin:12px 0;flex-wrap:nowrap}
+  p{font-size:14px;margin:.5em 0;color:#b5d2cc}
+</style>
+<header><h1>Hải Vân &nbsp;·&nbsp; Milestone 02</h1><span><a href="after/low.webm">Drive through 500 m</a> &nbsp;·&nbsp; <a href="extended/low.webm">Take the switchback</a></span></header>
+<nav>
+  <label>Checkpoint<select id="stop"><option value="0">0 m</option><option value="500" selected>500 m</option><option value="1000">1,000 m</option><option value="1500">1,500 m</option><option value="2000">2,000 m</option><option value="2500">2,500 m</option><option value="3000">3,000 m</option><option value="280">280 m · southbound</option></select></label>
+  <label>Graphics<select id="preset"><option>Low</option><option>Medium</option><option>High</option></select></label>
+  <label>Camera<select id="view"><option>Chase</option><option>Hood</option><option>Driver</option></select></label>
+  <span>1280 × 720</span>
+</nav>
+<figure><img id="after" alt="Milestone 02"><img id="before" alt="Milestone 01"></figure>
+<footer><a id="old">Before · 01</a><input aria-label="Width of the before image" type="range" value="39"><a id="new">After · 02</a></footer>
+<p>Drag the slider or click either link for the full frame. The extra southbound view uses the chase camera.</p>
+<p>Exact endpoint placements bypass the normal vehicle setback. At 3,000 m the car straddles the end barrier in both captures. Normal driving stops short of it. See the <a href="after/low-12-chase.jpg">normal start</a> and <a href="after/low-2997-chase.jpg">lookout</a>.</p>
+<script>
+  const el = id => document.getElementById(id)
+  function refresh() {
+    const south = el('stop').value === '280'
+    if (south) el('view').selectedIndex = 0
+    el('view').disabled = south
+    const file = ['preset','stop','view'].map(id => el(id).value.toLowerCase()).join('-') + '.jpg'
+    el('before').src = el('old').href = 'before/' + file
+    el('after').src = el('new').href = 'after/' + file
+  }
+  function split() {
+    document.querySelector('figure').style.setProperty('--split', document.querySelector('input').value + '%')
+  }
+  document.querySelectorAll('select').forEach(select => select.onchange = refresh)
+  document.querySelector('input').oninput = split
+  refresh()
+  split()
+</script>
+</html>

@@ -1,8 +1,10 @@
 # HẢI VÂN
 
-**Vietnam Coastal Drive · Milestone 01**
+**Vietnam Coastal Drive · Milestone 02**
 
 An original, browser-based scenic driving prototype inspired by the southern ascent of Hải Vân Pass above Đà Nẵng Bay. Follow a continuous 3 km mountain road through coastal slopes, tropical vegetation and a tight switchback to a fictional mountain lookout. The route and scenery are geographically inspired approximations.
+
+[Compare before and after in the local viewer](http://127.0.0.1:5173/screenshots/m02/index.html) once the development server is running. The [Milestone 02 report](docs/MILESTONE-02.md) covers the reference study, measurements, limitations and Owner review.
 
 ## Start on Windows
 
@@ -43,9 +45,9 @@ Slow down before the sharp switchback. The final widened stopping area offers sp
 
 | Preset | Rendering |
 | --- | --- |
-| Low | 720p height cap, economical terrain and vegetation, disabled real-time shadows |
-| Medium | 1080p height cap, more vegetation, 1024px shadows |
-| High | 1440p height cap, up to 1.5× pixel ratio, fuller vegetation, 2048px shadows and longer draw distance |
+| Low | 720p height cap, detailed leaf clusters near the car, baked shade and contact shadows |
+| Medium | 900p height cap, longer detailed vegetation range, baked shade and contact shadows |
+| High | 1440p height cap, up to 1.5× pixel ratio, fuller vegetation, selectively updated 1536px shadows and longer draw distance |
 
 The Settings panel can show FPS, render calls and triangle count. Actual performance depends on the browser and its selected GPU.
 
@@ -60,7 +62,7 @@ npm.cmd run test:browser
 npm.cmd run preview
 ```
 
-Browser verification uses the installed desktop Chrome via Playwright. To use Edge instead, set `$env:DRIVE_BROWSER = 'msedge'` before running the test. `$env:DRIVE_SOFTWARE = '1'` forces SwiftShader for diagnosis, and `$env:DRIVE_HEADED = '1'` runs a visible browser. Browser tests generate screenshots in `screenshots/` and record the renderer and performance samples. The full-road simulation tests drive the actual simulation in both directions using continuous steering and pedal inputs. Screenshot placement uses development-only inspection controls.
+Browser verification uses the installed desktop Chrome via Playwright. To use Edge instead, set `$env:DRIVE_BROWSER = 'msedge'` before running the test. `$env:DRIVE_SOFTWARE = '1'` forces SwiftShader for diagnosis, and `$env:DRIVE_HEADED = '1'` runs a visible browser. Browser tests generate disposable screenshots in `test-results/drive/` and record the renderer and performance samples. The full-road simulation tests drive the actual simulation in both directions using continuous steering and pedal inputs. Screenshot placement uses development-only inspection controls.
 
 ## Project layout
 
@@ -73,4 +75,4 @@ Browser verification uses the installed desktop Chrome via Playwright. To use Ed
 - `tests/` — simulation and browser verification
 - `screenshots/` — screenshot evidence and render sample data
 
-See [research and reference provenance](docs/RESEARCH.md), [asset attribution](docs/ASSETS.md), and [milestone assessment](docs/MILESTONE-01.md).
+See [research and reference provenance](docs/RESEARCH.md), [asset attribution](docs/ASSETS.md), [Milestone 02](docs/MILESTONE-02.md) and the historical [Milestone 01 assessment](docs/MILESTONE-01.md).
