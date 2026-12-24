@@ -16,6 +16,27 @@ export interface RoadLocation {
   point: RoutePoint
 }
 
+interface RoadSegment {
+  x: number
+  z: number
+  dx: number
+  dz: number
+  lengthSquared: number
+}
+
+interface RoadCell {
+  segments: number[]
+  minX: number
+  minZ: number
+  maxX: number
+  maxZ: number
+}
+
+interface RoadProjection {
+  squared: number
+  index: number
+}
+
 export const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 export const smoothstep = (a: number, b: number, value: number) => {
   const t = clamp((value - a) / (b - a), 0, 1)
@@ -25,12 +46,25 @@ export const wrapAngle = (angle: number) => Math.atan2(Math.sin(angle), Math.cos
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t
 export const rightEdgeWidth = (s: number) =>
   4.0 + 5.5 * smoothstep(2835, 2895, s) * (1 - smoothstep(3050, 3210, s))
+  + 10 * smoothstep(19685, 19745, s)
 // Sections with open coastal or summit views keep lower canopy density and
 // more ground cover. The first 3 km windows match accepted M02 exactly.
+const openVistas = [
+  [-1000, 510], [1200, 2070], [2560, 3360], [6410, 6760],
+  [9550, 10550], [11560, 11920], [15400, 16050],
+  [17100, 17950], [18040, 18740], [19140, 20000],
+] as const
 export const isOpenVista = (s: number) =>
-  s < 510 || (s >= 1200 && s < 2070) || (s >= 2560 && s < 3360)
-  || (s >= 9500 && s < 10550) || (s >= 15400 && s < 16050)
-  || (s >= 17100 && s < 19850)
+  openVistas.some(([start, end]) => s >= start && s < end)
+
+export function openVistaStrength(s: number) {
+  for (const [start, end] of openVistas) {
+    if (s >= start - 75 && s < end + 75) {
+      return smoothstep(start - 75, start + 75, s) * (1 - smoothstep(end - 75, end + 75, s))
+    }
+  }
+  return 0
+}
 const hash2 = (x: number, y: number) => {
   let n = Math.imul(Math.floor(x), 374761393) + Math.imul(Math.floor(y), 668265263)
   n = Math.imul(n ^ (n >>> 13), 1274126177)
@@ -153,8 +187,8 @@ export const extensionPolyline = [
 const cellSize = 40
 const acceptedPrefixLength = 3000
 // SRTM 30 m samples (OpenTopoData) along QL.1 from the old 3 km endpoint,
-// over Háº£i VÃ¢n Quan, and down to the LÄƒng CÃ´ approach. Distances are metres
-// along the surveyed extension. The first sample is anchored to the accepted
+// over Hải Vân Quan, and down to the Lăng Cô approach. Distances are metres
+// along the modeled extension. The first sample is anchored to the accepted
 // 174.6 m endpoint; the northern approach lands at 9 m.
 const extensionSurveyLength = 16842
 // SRTM 30 m samples (OpenTopoData) resampled south to north along QL.1
@@ -222,7 +256,7 @@ export function routeElevation(s: number) {
   const measured = profileAt(local)
   if (local >= blendLength) return measured
   // Cubic Hermite transition preserves the accepted endpoint height and
-  // grade, then eases into the surveyed SRTM profile by 6 km.
+  // grade, then eases into the SRTM-derived profile by 6 km.
   const t = local / blendLength
   const p0 = legacyElevation(acceptedPrefixLength)
   const p1 = profileAt(blendLength)
@@ -240,6 +274,8 @@ export const routeMetadata = {
   dataSource: 'OpenStreetMap QL.1 Đèo Hải Vân way geometry (ODbL 1.0) + OpenTopoData SRTM 30 m elevation samples',
   summitDistance: 10002,
   summitElevation: 475,
+  heritageGateDistance: 9802,
+  langCoViewpointDistance: 18170,
   coastDesignation: 'Lăng Cô Bay / north-west approach',
 }
 
@@ -255,14 +291,10 @@ export class Route {
   private readonly extensionZ: number[]
   private readonly extensionDistance: number[]
   private readonly extensionLength: number
-  private readonly coarseCells = new Map<string, number[]>()
-  private readonly coarseCellSize = 192
+  private readonly segments: RoadSegment[] = []
+  private readonly coarseCells: RoadCell[]
   private readonly fieldPoints: number[] = []
   private readonly fieldShore: number[] = []
-  private readonly fieldSeaward: number[] = []
-  private readonly fieldCells = new Map<string, number[]>()
-  private readonly fieldCellSize = 256
-  private readonly fieldGrid: number[] = []
   private readonly gridCells = new Map<string, number[]>()
   private static readonly GRID_CELL = 64
   private static readonly MACRO_RES = 64
@@ -282,6 +314,8 @@ export class Route {
   private readonly stationPhaseB: Float32Array
   private readonly stationSeaSlope: Float32Array
   private readonly stationEdgeSeaward: Float32Array
+  private readonly stationNormalX: Float64Array
+  private readonly stationNormalZ: Float64Array
 
   constructor() {
     this.prefixCurve = new CatmullRomCurve3(prefixControls.map(([x, z]) => new Vector3(x, 0, z)), false, 'centripetal')
@@ -363,38 +397,36 @@ export class Route {
         }
       }
     }
-    // Complete coarse segment index for exact nearest-road queries beyond the
-    // 104 m local-cell guarantee.
+    // Group segments by midpoint. Each cell records bounds around its entire
+    // segments so its nearest possible distance is a safe pruning threshold.
+    const coarseCells = new Map<string, RoadCell>()
+    const coarseCellSize = 192
     for (let i = 0; i < count; i++) {
       const a = this.points[i], b = this.points[i + 1]
-      const x0 = Math.floor(Math.min(a.x, b.x) / this.coarseCellSize)
-      const x1 = Math.floor(Math.max(a.x, b.x) / this.coarseCellSize)
-      const z0 = Math.floor(Math.min(a.z, b.z) / this.coarseCellSize)
-      const z1 = Math.floor(Math.max(a.z, b.z) / this.coarseCellSize)
-      for (let cz = z0; cz <= z1; cz++) {
-        for (let cx = x0; cx <= x1; cx++) {
-          const key = `${cx},${cz}`
-          const values = this.coarseCells.get(key)
-          if (values) values.push(i)
-          else this.coarseCells.set(key, [i])
-        }
+      const dx = b.x - a.x, dz = b.z - a.z
+      this.segments.push({ x: a.x, z: a.z, dx, dz, lengthSquared: dx * dx + dz * dz || 1 })
+      const cx = Math.floor((a.x + b.x) / (2 * coarseCellSize))
+      const cz = Math.floor((a.z + b.z) / (2 * coarseCellSize))
+      const key = `${cx},${cz}`
+      let cell = coarseCells.get(key)
+      if (!cell) {
+        cell = { segments: [], minX: Infinity, minZ: Infinity, maxX: -Infinity, maxZ: -Infinity }
+        coarseCells.set(key, cell)
       }
+      cell.segments.push(i)
+      cell.minX = Math.min(cell.minX, a.x, b.x)
+      cell.minZ = Math.min(cell.minZ, a.z, b.z)
+      cell.maxX = Math.max(cell.maxX, a.x, b.x)
+      cell.maxZ = Math.max(cell.maxZ, a.z, b.z)
     }
+    this.coarseCells = [...coarseCells.values()]
     // Smooth coarse road-elevation field used by the 2D natural terrain.
     // Storing one sample every 32 m keeps the field continuous across
     // switchbacks where two branches carry different elevations.
     for (let i = 0; i < this.points.length; i += 16) {
       const p = this.points[i]
-      const id = this.fieldPoints.length
       this.fieldPoints.push(i)
       this.fieldShore.push(shoreDistance(p.x, p.z))
-      const normalX = Math.cos(p.heading), normalZ = -Math.sin(p.heading)
-      this.fieldSeaward.push(shoreDistance(p.x + normalX * 55, p.z + normalZ * 55)
-        < shoreDistance(p.x - normalX * 55, p.z - normalZ * 55) ? 1 : -1)
-      const key = `${Math.floor(p.x / this.fieldCellSize)},${Math.floor(p.z / this.fieldCellSize)}`
-      const values = this.fieldCells.get(key)
-      if (values) values.push(id)
-      else this.fieldCells.set(key, [id])
     }
     // Dense 4 m station grid for the local terrain kernel.
     const stationCount = Math.ceil(this.points.length / 2)
@@ -406,8 +438,9 @@ export class Route {
     this.stationPhaseB = new Float32Array(stationCount)
     this.stationSeaSlope = new Float32Array(stationCount)
     this.stationEdgeSeaward = new Float32Array(stationCount)
+    this.stationNormalX = new Float64Array(stationCount)
+    this.stationNormalZ = new Float64Array(stationCount)
     for (let i = 0; i < this.points.length; i += 2) {
-      this.fieldGrid.push(i)
       const p = this.points[i]
       const k = i >> 1
       const station = i * this.step
@@ -434,6 +467,8 @@ export class Route {
       const shoreAtRoad = Math.max(24, this.fieldShore[fieldIndex])
       this.stationSeaSlope[k] = clamp(p.y / shoreAtRoad / Math.max(0.48, Math.cos(p.heading)), 0.12, 1.3)
       this.stationEdgeSeaward[k] = rightEdgeWidth(station) + 1.6
+      this.stationNormalX[k] = Math.cos(p.heading)
+      this.stationNormalZ[k] = -Math.sin(p.heading)
       const key = `${Math.floor(p.x / Route.GRID_CELL)},${Math.floor(p.z / Route.GRID_CELL)}`
       const values = this.gridCells.get(key)
       if (values) values.push(i)
@@ -490,16 +525,6 @@ export class Route {
     }
   }
 
-  private hasFieldNeighborhood(x: number, z: number) {
-    const cx = Math.floor(x / this.fieldCellSize), cz = Math.floor(z / this.fieldCellSize)
-    for (let dz = -2; dz <= 2; dz++) {
-      for (let dx = -2; dx <= 2; dx++) {
-        if (this.fieldCells.has((cx + dx) + ',' + (cz + dz))) return true
-      }
-    }
-    return false
-  }
-
   sample(distance: number): RoutePoint {
     const index = clamp(distance, 0, this.length) / this.step
     const a = this.points[Math.floor(index)]
@@ -547,14 +572,15 @@ export class Route {
   nearest(x: number, z: number): RoadLocation {
     const key = `${Math.floor(x / cellSize)},${Math.floor(z / cellSize)}`
     const local = this.cells.get(key)
+    const best = { squared: Infinity, index: 0 }
     if (local) {
-      const location = this.findNearest(x, z, local)
-      const radius = Math.hypot(x - location.point.x, z - location.point.z)
+      this.projectSegments(x, z, local, best)
       // Every route sample within 104 m of this point is guaranteed to be in
       // the local cell list, so a result inside 95 m is already exact.
-      if (radius <= 95) return location
+      if (best.squared <= 95 * 95) return this.makeLocation(x, z, best.index)
     }
-    return this.findNearestCoarse(x, z)
+    this.projectCoarse(x, z, best)
+    return this.makeLocation(x, z, best.index)
   }
 
   private makeLocation(x: number, z: number, bestIndex: number): RoadLocation {
@@ -562,96 +588,60 @@ export class Route {
     const point = this.sample(distance)
     // Offset uses the exact interpolated segment normal, not the blended
     // heading, so sharp bends preserve true perpendicular distance.
-    const a = this.points[Math.floor(bestIndex)]
-    const b = this.points[Math.min(this.points.length - 1, Math.floor(bestIndex) + 1)]
-    const dx = b.x - a.x, dz = b.z - a.z
+    // The end projection is in the final segment at t = 1. Use that segment
+    // for lateral offset just as at the start of the first segment.
+    const segment = this.segments[Math.min(Math.floor(bestIndex), this.segments.length - 1)]
+    const { dx, dz } = segment
     const length = Math.hypot(dx, dz) || 1
     const offset = ((x - point.x) * dz - (z - point.z) * dx) / length
     return { distance, offset, point }
   }
 
-  private findNearest(x: number, z: number, candidates?: number[]): RoadLocation {
-    let best = Infinity
-    let bestIndex = 0
-    const count = candidates?.length ?? this.points.length - 1
-    for (let j = 0; j < count; j++) {
-      const i = candidates ? candidates[j] : j
-      const a = this.points[i]
-      const b = this.points[i + 1]
-      const dx = b.x - a.x
-      const dz = b.z - a.z
-      const t = clamp(((x - a.x) * dx + (z - a.z) * dz) / (dx * dx + dz * dz), 0, 1)
-      const ex = x - a.x - dx * t
-      const ez = z - a.z - dz * t
+  private projectSegments(x: number, z: number, candidates: number[], best: RoadProjection) {
+    let squared = best.squared, index = best.index
+    for (let j = 0; j < candidates.length; j++) {
+      const i = candidates[j]
+      const segment = this.segments[i]
+      const ox = x - segment.x, oz = z - segment.z
+      const t = clamp((ox * segment.dx + oz * segment.dz) / segment.lengthSquared, 0, 1)
+      const ex = ox - segment.dx * t
+      const ez = oz - segment.dz * t
       const distanceSquared = ex * ex + ez * ez
-      if (distanceSquared < best) {
-        best = distanceSquared
-        bestIndex = i + t
+      if (distanceSquared < squared) {
+        squared = distanceSquared
+        index = i + t
       }
     }
-    return this.makeLocation(x, z, bestIndex)
+    best.squared = squared
+    best.index = index
   }
 
-  // Exact nearest-segment lookup outside the dense local-cell guarantee.
-  // Expanding square rings stop once the best hit is closer than any
-  // unvisited cell can be. Hairpins and stacked bends remain unambiguous
-  // because every segment within reach is tested.
-  private findNearestCoarse(x: number, z: number): RoadLocation {
-    const size = this.coarseCellSize
-    const cx = Math.floor(x / size), cz = Math.floor(z / size)
-    const local = Math.min(x - cx * size, (cx + 1) * size - x, z - cz * size, (cz + 1) * size - z)
-    let best = Infinity
-    let bestIndex = 0
-    let found = false
-    const limit = 40
-    for (let ring = 0; ring <= limit; ring++) {
-      for (let dz = -ring; dz <= ring; dz++) {
-        for (let dx = -ring; dx <= ring; dx++) {
-          if (Math.max(Math.abs(dx), Math.abs(dz)) !== ring) continue
-          const list = this.coarseCells.get((cx + dx) + ',' + (cz + dz))
-          if (!list) continue
-          for (let k = 0; k < list.length; k++) {
-            const i = list[k]
-            const a = this.points[i], b = this.points[i + 1]
-            const sx = b.x - a.x, sz = b.z - a.z
-            const t = clamp(((x - a.x) * sx + (z - a.z) * sz) / (sx * sx + sz * sz), 0, 1)
-            const ex = x - a.x - sx * t, ez = z - a.z - sz * t
-            const d2 = ex * ex + ez * ez
-            if (d2 < best) {
-              best = d2
-              bestIndex = i + t
-              found = true
-            }
-          }
+  private cellDistanceSquared(x: number, z: number, cell: RoadCell) {
+    const dx = Math.max(cell.minX - x, x - cell.maxX, 0)
+    const dz = Math.max(cell.minZ - z, z - cell.maxZ, 0)
+    return dx * dx + dz * dz
+  }
+
+  private projectCoarse(x: number, z: number, best: RoadProjection) {
+    // Seed from the closest cluster if the local index found nothing. Only
+    // occupied clusters whose bounds can beat that hit need segment tests.
+    let seed: RoadCell | undefined
+    if (!Number.isFinite(best.squared)) {
+      let closest = Infinity
+      for (const cell of this.coarseCells) {
+        const squared = this.cellDistanceSquared(x, z, cell)
+        if (squared < closest) {
+          closest = squared
+          seed = cell
         }
       }
-      if (found) {
-        const safe = local + ring * size
-        if (best <= safe * safe) break
+      if (seed) this.projectSegments(x, z, seed.segments, best)
+    }
+    for (const cell of this.coarseCells) {
+      if (cell !== seed && this.cellDistanceSquared(x, z, cell) < best.squared) {
+        this.projectSegments(x, z, cell.segments, best)
       }
     }
-    if (!found) {
-      // Far outside the loaded terrain: seed from the coarse road field then
-      // refine the surrounding station window.
-      let coarseBest = Infinity
-      let seed = 0
-      for (let k = 0; k < this.fieldPoints.length; k++) {
-        const p = this.points[this.fieldPoints[k]]
-        const d2 = (x - p.x) ** 2 + (z - p.z) ** 2
-        if (d2 < coarseBest) { coarseBest = d2; seed = this.fieldPoints[k] }
-      }
-      const count = this.points.length - 1
-      const from = Math.max(0, seed - 48), to = Math.min(count - 1, seed + 48)
-      for (let i = from; i <= to; i++) {
-        const a = this.points[i], b = this.points[i + 1]
-        const sx = b.x - a.x, sz = b.z - a.z
-        const t = clamp(((x - a.x) * sx + (z - a.z) * sz) / (sx * sx + sz * sz), 0, 1)
-        const ex = x - a.x - sx * t, ez = z - a.z - sz * t
-        const d2 = ex * ex + ez * ez
-        if (d2 < best) { best = d2; bestIndex = i + t; found = true }
-      }
-    }
-    return this.makeLocation(x, z, bestIndex)
   }
 
   elevationAt(s: number) {
@@ -729,7 +719,9 @@ export class Route {
       : x < crossSection.x ? hillHeight : slopeHeight
     const candidates = this.cells.get(`${Math.floor(x / cellSize)},${Math.floor(z / cellSize)}`)
     if (!candidates) return natural
-    const location = this.findNearest(x, z, candidates)
+    const nearest = { squared: Infinity, index: 0 }
+    this.projectSegments(x, z, candidates, nearest)
+    const location = this.makeLocation(x, z, nearest.index)
     const { point, offset, distance } = location
     const radius = Math.hypot(x - point.x, z - point.z)
     const edge = offset > 0 ? this.rightEdge(distance) + 1.6 : 6.6
@@ -842,37 +834,31 @@ export class Route {
   private geoTerrainHeight(x: number, z: number): number {
     const kind = waterKindAt(x, z)
     const shore = shoreDistance(x, z)
-    const candidates = this.cells.get(`${Math.floor(x / cellSize)},${Math.floor(z / cellSize)}`)
-    let location: RoadLocation
-    let nearestRadius: number
-    if (candidates) {
-      location = this.findNearest(x, z, candidates)
-      nearestRadius = Math.hypot(x - location.point.x, z - location.point.z)
-      if (nearestRadius > 95) {
-        location = this.findNearestCoarse(x, z)
-        nearestRadius = Math.hypot(x - location.point.x, z - location.point.z)
-      }
-    } else {
-      location = this.findNearestCoarse(x, z)
-      nearestRadius = Math.hypot(x - location.point.x, z - location.point.z)
-    }
-    const macro = this.macroHeight(x, z, kind, shore, nearestRadius)
-    if (nearestRadius > 72) return macro
+    const location = this.nearest(x, z)
+    const nearestRadius = Math.hypot(x - location.point.x, z - location.point.z)
+    if (nearestRadius > 72) return this.macroHeight(x, z, kind, shore, nearestRadius)
     const nearestEdge = lerp(6.6, this.rightEdge(location.distance) + 1.6, smoothstep(-5, 5, location.offset))
     const blendStart = kind === 'land' ? nearestEdge + 5 : nearestEdge + 1
     const blendEnd = kind === 'land' ? 72 : nearestEdge + 14
     const blend = smoothstep(blendStart, blendEnd, nearestRadius)
-    if (blend >= 1) return macro
+    if (blend >= 1) return this.macroHeight(x, z, kind, shore, nearestRadius)
     // Fixed 4 m station grid weighted by absolute distance. Near the pavement
     // the sigmoid is tight, preserving exact clearance; farther out it widens
     // just enough to bridge adjacent hairpin arcs smoothly.
     const detail = 3.3 * Math.sin(x / 42 + z / 57) + 1.7 * Math.sin(z / 21 - x / 29)
     const roughness = 2.2 * Math.sin(x / 9 + z / 13)
       + 1.1 * Math.sin(x / 3.7 - z / 6.1 + Math.sin(z / 12))
+    const nearestLocal = this.localBranchHeight(location.point, Math.round(location.distance / 4),
+      location.offset, nearestRadius, detail, roughness)
+    // The nearest cross-section fully defines the pavement and immediate
+    // shoulder. Skip the neighbouring-branch kernel in this area.
+    const anchor = 1 - smoothstep(nearestEdge + 0.35, nearestEdge + 2.6, nearestRadius)
+    if (anchor === 1) return nearestLocal
     const sigma = 2.2 + smoothstep(6.5, 13, nearestRadius) * 4.3
       + smoothstep(14, 40, nearestRadius) * nearestRadius * 0.38
     const reach = sigma * 2.9
     const span = nearestRadius + reach
+    const spanSquared = span * span
     const cell = Route.GRID_CELL
     const cx0 = Math.floor((x - span) / cell), cx1 = Math.floor((x + span) / cell)
     const cz0 = Math.floor((z - span) / cell), cz1 = Math.floor((z + span) / cell)
@@ -885,25 +871,20 @@ export class Route {
           const i = list[k]
           const p = this.points[i]
           const dx = x - p.x, dz = z - p.z
-          if (Math.abs(dx) > span || Math.abs(dz) > span) continue
-          const r = Math.hypot(dx, dz)
-          if (r - nearestRadius > reach) continue
-          const offset = dx * Math.cos(p.heading) - dz * Math.sin(p.heading)
-          const height = this.localBranchHeight(p, i >> 1, offset, r, detail, roughness)
-          const weight = Math.exp(-(((r / sigma) ** 2)))
+          const squared = dx * dx + dz * dz
+          if (squared > spanSquared) continue
+          const r = Math.sqrt(squared)
+          const station = i >> 1
+          const offset = dx * this.stationNormalX[station] + dz * this.stationNormalZ[station]
+          const height = this.localBranchHeight(p, station, offset, r, detail, roughness)
+          const weight = Math.exp(-((r / sigma) ** 2))
           sumH += height * weight
           sumW += weight
         }
       }
     }
-    const nearestLocal = this.localBranchHeight(location.point, Math.round(location.distance / 4),
-      location.offset, nearestRadius, detail, roughness)
-    if (sumW <= 0) return lerp(nearestLocal, macro, blend)
-    // Within the pavement and immediate shoulder the nearest cross-section
-    // is unambiguous; anchor the kernel field to it so the road never floats.
-    const anchor = 1 - smoothstep(nearestEdge + 0.35, nearestEdge + 2.6, nearestRadius)
-    const localHeight = lerp(sumH / sumW, nearestLocal, anchor)
-    return lerp(localHeight, macro, blend)
+    const localHeight = sumW > 0 ? lerp(sumH / sumW, nearestLocal, anchor) : nearestLocal
+    return blend > 0 ? lerp(localHeight, this.macroHeight(x, z, kind, shore, nearestRadius), blend) : localHeight
   }
 
   terrainHeight(x: number, z: number): number {

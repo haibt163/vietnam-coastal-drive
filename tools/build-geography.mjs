@@ -1,16 +1,15 @@
-// Regenerates src/geography-data.ts from the checked-in OSM research extracts.
-// Source data: OpenStreetMap contributors, ODbL 1.0 (research-coast-water.json),
-// and the extension control fit in research-extension-final.json.
+// Regenerates src/geography-data.ts from the checked-in source subset.
+// Source data: OpenStreetMap contributors, ODbL 1.0.
 import { readFileSync, writeFileSync } from 'node:fs'
 
 const root = new URL('../', import.meta.url)
-const read = name => JSON.parse(readFileSync(new URL(name, root), 'utf8'))
+const source = JSON.parse(readFileSync(new URL('data/hai-van-coast-source.json', root), 'utf8'))
 
 // Affine fit from OSM lon/lat to the game's logical x/z metres. The extension
 // control rows pair each game-space route sample with its OSM coordinate.
 // An affine transform is required: a pure similarity fit leaves up to 114 m
 // residual because the surveyed extension fit carries scale and shear.
-const controls = read('research-extension-final.json')
+const { controls } = source
 const LON0 = 108.12, LAT0 = 16.19, UNIT = 100000
 let sxx = 0, sxv = 0, svv = 0, su = 0, sv = 0
 let bx0 = 0, bx1 = 0, bx2 = 0, bz0 = 0, bz1 = 0, bz2 = 0
@@ -53,13 +52,15 @@ for (const [x, z, lat, lon] of controls) {
 }
 residual /= controls.length
 
-const osm = read('research-coast-water.json').elements
+function mapWay(id) {
+  const nodes = source.waysInLatitudeLongitudeOrder[id]
+  if (!nodes?.length) throw new Error(`Missing OSM way ${id}`)
+  return nodes.map(([lat, lon]) => toGame(lat, lon))
+}
 const coastIds = [479491774, 1185556453, 139984141]
 const mappedCoast = []
 for (const id of coastIds) {
-  const element = osm.find(item => item.id === id)
-  if (!element?.geometry) throw new Error(`Missing OSM coastline way ${id}`)
-  const points = element.geometry.map(point => toGame(point.lat, point.lon))
+  const points = mapWay(id)
   if (mappedCoast.length) {
     const prev = mappedCoast[mappedCoast.length - 1]
     if (Math.hypot(prev[0] - points[0][0], prev[1] - points[0][1]) > 3) {
@@ -130,14 +131,11 @@ for (let step = 1; step <= 24; step++) {
 const realCoast = rdp(mappedCoast.slice(spliceIndex), 3.5)
 boundary.push(...realCoast.slice(1))
 
-const lagoonElement = osm.find(item => item.id === 139993850)
-if (!lagoonElement?.geometry) throw new Error('Missing Đầm Lập An lagoon polygon')
-const lagoonRaw = lagoonElement.geometry.map(point => toGame(point.lat, point.lon))
+const lagoonRaw = mapWay(139993850)
 if (Math.hypot(lagoonRaw[0][0] - lagoonRaw.at(-1)[0], lagoonRaw[0][1] - lagoonRaw.at(-1)[1]) < 1) lagoonRaw.pop()
 const lagoon = rdp([...lagoonRaw, lagoonRaw[0]], 5).slice(0, -1)
 
-const islandElement = osm.find(item => item.id === 118908747)
-const islandRaw = islandElement.geometry.map(point => toGame(point.lat, point.lon))
+const islandRaw = mapWay(118908747)
 if (Math.hypot(islandRaw[0][0] - islandRaw.at(-1)[0], islandRaw[0][1] - islandRaw.at(-1)[1]) < 1) islandRaw.pop()
 const island = rdp([...islandRaw, islandRaw[0]], 16).slice(0, -1)
 

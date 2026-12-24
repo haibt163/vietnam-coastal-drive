@@ -26,8 +26,7 @@ test('land, sea and lagoon follow the 2D coastline and lagoon geometry', () => {
   assert.equal(waterKindAt(-3000, 15000), 'ocean', 'northern Lăng Cô bay')
   assert.equal(waterKindAt(-6000, 8000), 'land', 'inland mountain ridge')
   assert.equal(waterKindAt(-50, 1200), 'land', 'southern climb foothill')
-  // Every road centreline sample is on land except nothing: the road never
-  // requires a water override along its centreline.
+  // The centreline never requires a water override.
   for (let s = 0; s <= route.length; s += 10) {
     const p = route.sample(s)
     assert.equal(route.waterKind(p.x, p.z), 'land', `Road centre at ${s} m must be land`)
@@ -99,6 +98,29 @@ test('full-route terrain clearance and nearest-road projection', () => {
     const nearest = route.nearest(p.x, p.z)
     assert.ok(Math.abs(nearest.distance - s) < 0.08, `Hairpin nearest station drifted at ${s}: ${nearest.distance}`)
     assert.ok(Math.abs(nearest.offset) < 0.05)
+  }
+})
+
+test('the Lăng Cô turnaround widens continuously and remains above the lagoon', () => {
+  assert.equal(route.rightEdge(19685), 4)
+  assert.equal(route.rightEdge(19745), 14)
+  assert.equal(route.rightEdge(route.length), 14)
+  const atRail = route.at(route.length, 9)
+  const endProjection = route.nearest(atRail.x, atRail.z)
+  assert.ok(Math.abs(endProjection.distance - route.length) < 0.01)
+  assert.ok(Math.abs(endProjection.offset - 9) < 0.01, 'End projection must keep the cross-road offset')
+  for (let s = 19685; s <= route.length; s += 1) {
+    const width = route.rightEdge(s)
+    assert.ok(Math.abs(route.rightEdge(s + 1) - width) < 0.27, `Turnaround taper jumps at ${s} m`)
+    assert.ok(Math.abs(route.sample(s).curvature) * (width + 1.1) < 0.75,
+      `Turnaround edge risks folding over the centreline at ${s} m`)
+    for (const offset of [4, 0.5 * (width + 4), width, width + 1.1]) {
+      const p = route.at(s, offset)
+      const ground = route.terrainHeight(p.x, p.z)
+      assert.ok(ground > 0.25 && ground < p.y - 0.015,
+        `Turnaround loses water or pavement clearance at ${s} m offset ${offset}`)
+      assert.ok(ground > p.y - 0.68, `Turnaround is unsupported at ${s} m offset ${offset}`)
+    }
   }
 })
 

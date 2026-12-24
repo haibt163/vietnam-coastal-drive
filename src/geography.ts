@@ -107,14 +107,19 @@ export function isIslandAt(x: number, z: number) {
 // Distance to the nearest coast or lagoon shoreline segment, capped at the
 // search radius. Used for shoreline slopes and beaches, never for collision.
 const SHORE_CELL = 128
+export const SHORE_DISTANCE_CAP = 384
 const shoreCells = new Map<string, number[]>()
-interface ShoreSegment { ax: number; az: number; bx: number; bz: number; dx: number; dz: number; length2: number }
+interface ShoreSegment { ax: number; az: number; dx: number; dz: number; length2: number }
 const shoreSegments: ShoreSegment[] = []
 function addShoreEdge(ax: number, az: number, bx: number, bz: number) {
   const dx = bx - ax, dz = bz - az
-  const index = shoreSegments.push({ ax, az, bx, bz, dx, dz, length2: dx * dx + dz * dz || 1 }) - 1
-  const x0 = Math.floor(Math.min(ax, bx) / SHORE_CELL), x1 = Math.floor(Math.max(ax, bx) / SHORE_CELL)
-  const z0 = Math.floor(Math.min(az, bz) / SHORE_CELL), z1 = Math.floor(Math.max(az, bz) / SHORE_CELL)
+  const index = shoreSegments.push({ ax, az, dx, dz, length2: dx * dx + dz * dz || 1 }) - 1
+  // A query can only see an edge inside its distance cap. Insert each edge
+  // once into every potentially affected cell, including across boundaries.
+  const x0 = Math.floor((Math.min(ax, bx) - SHORE_DISTANCE_CAP) / SHORE_CELL)
+  const x1 = Math.floor((Math.max(ax, bx) + SHORE_DISTANCE_CAP) / SHORE_CELL)
+  const z0 = Math.floor((Math.min(az, bz) - SHORE_DISTANCE_CAP) / SHORE_CELL)
+  const z1 = Math.floor((Math.max(az, bz) + SHORE_DISTANCE_CAP) / SHORE_CELL)
   for (let cz = z0; cz <= z1; cz++) {
     for (let cx = x0; cx <= x1; cx++) {
       const key = cx + ',' + cz
@@ -132,33 +137,20 @@ for (let i = 0; i < lagoonPolygon.length; i += 2) {
   addShoreEdge(lagoonPolygon[i], lagoonPolygon[i + 1], lagoonPolygon[j], lagoonPolygon[j + 1])
 }
 
-export const SHORE_DISTANCE_CAP = 384
-
 export function shoreDistance(x: number, z: number) {
   const cx = Math.floor(x / SHORE_CELL), cz = Math.floor(z / SHORE_CELL)
-  const local = Math.min(x - cx * SHORE_CELL, (cx + 1) * SHORE_CELL - x,
-    z - cz * SHORE_CELL, (cz + 1) * SHORE_CELL - z)
+  const candidates = shoreCells.get(cx + ',' + cz)
+  if (!candidates) return SHORE_DISTANCE_CAP
   let best = SHORE_DISTANCE_CAP * SHORE_DISTANCE_CAP
-  const maxRing = Math.ceil(SHORE_DISTANCE_CAP / SHORE_CELL)
-  for (let ring = 0; ring <= maxRing; ring++) {
-    for (let dz = -ring; dz <= ring; dz++) {
-      for (let dx = -ring; dx <= ring; dx++) {
-        if (Math.max(Math.abs(dx), Math.abs(dz)) !== ring) continue
-        const list = shoreCells.get((cx + dx) + ',' + (cz + dz))
-        if (!list) continue
-        for (let k = 0; k < list.length; k++) {
-          const seg = shoreSegments[list[k]]
-          const t = Math.max(0, Math.min(1, ((x - seg.ax) * seg.dx + (z - seg.az) * seg.dz) / seg.length2))
-          const ex = x - seg.ax - seg.dx * t, ez = z - seg.az - seg.dz * t
-          const d2 = ex * ex + ez * ez
-          if (d2 < best) best = d2
-        }
-      }
-    }
-    const safe = local + ring * SHORE_CELL
-    if (best <= safe * safe || ring === maxRing) break
+  for (let k = 0; k < candidates.length; k++) {
+    const seg = shoreSegments[candidates[k]]
+    const ox = x - seg.ax, oz = z - seg.az
+    const t = Math.max(0, Math.min(1, (ox * seg.dx + oz * seg.dz) / seg.length2))
+    const ex = ox - seg.dx * t, ez = oz - seg.dz * t
+    const d2 = ex * ex + ez * ez
+    if (d2 < best) best = d2
   }
-  return Math.min(SHORE_DISTANCE_CAP, Math.sqrt(best))
+  return Math.sqrt(best)
 }
 
 // Signed distance: positive inside water, negative on land.

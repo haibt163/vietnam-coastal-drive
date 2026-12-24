@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { clamp, smoothstep } from './route'
+import { clamp, openVistaStrength, smoothstep } from './route'
 
 function hash(x: number, y: number, seed: number) {
   let h = Math.imul(x + seed, 374761393) + Math.imul(y - seed, 668265263)
@@ -20,9 +20,12 @@ function noise(x: number, y: number, period: number, seed = 0) {
 export function roadShade(s: number, offset: number) {
   // Crown shadows fall into the road from the uphill shoulder. Forested
   // sections have wider shade, with breaks for exposed coastal viewpoints.
-  const woodland = 0.50 + 0.50 * Math.max(
+  const legacyWoodland = 0.50 + 0.50 * Math.max(
     smoothstep(300, 700, s) * (1 - smoothstep(1100, 1400, s)),
     smoothstep(1850, 2160, s) * (1 - smoothstep(2510, 2800, s)))
+  const extensionWoodland = 0.68 + 0.27 * noise(s / 210, 0, 1024, 37)
+    - 0.49 * openVistaStrength(s)
+  const woodland = THREE.MathUtils.lerp(legacyWoodland, extensionWoodland, smoothstep(3000, 3400, s))
   const width = -5.4 + woodland * (4.6 + noise(s / 21, 0, 1024, 41) * 7.4)
     + (noise(s / 6, 0, 1024, 15) - 0.5) * 2.6
   const crown = (1 - smoothstep(width - 0.9, width + 0.7, offset))
@@ -112,17 +115,21 @@ function roadsideLighting(material: THREE.MeshStandardMaterial, dapple: THREE.Te
     }
     shader.vertexShader = shader.vertexShader.replace('#include <common>', `#include <common>
       attribute float roadShade;
+      attribute float roadEdge;
       varying float vRoadShade;
+      varying float vRoadEdge;
       varying vec2 vRoadWorld;
       varying vec2 vRoadMetric;
     `).replace('#include <begin_vertex>', `#include <begin_vertex>
       vRoadShade = roadShade;
+      vRoadEdge = roadEdge;
       vRoadWorld = position.xz;
       vRoadMetric = uv * 3.5;
     `)
     shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>
       uniform sampler2D roadDapple;
       varying float vRoadShade;
+      varying float vRoadEdge;
       varying vec2 vRoadWorld;
       varying vec2 vRoadMetric;
       ${details ? 'uniform sampler2D roadWear; uniform sampler2D roadGravel;' : ''}
@@ -132,8 +139,7 @@ function roadsideLighting(material: THREE.MeshStandardMaterial, dapple: THREE.Te
       float foliagePattern = pattern.r;
       ${details || paint ? `
         float offset = vRoadMetric.x;
-        float roadEdge = 4.0 + 5.5 * smoothstep(2835.0, 2895.0, vRoadMetric.y);
-        float edgeDistance = min(min(offset + 4.0, roadEdge - offset), vRoadMetric.y + 0.1);
+        float edgeDistance = min(min(offset + 4.0, vRoadEdge - offset), vRoadMetric.y + 0.1);
         float dustPlume = smoothstep(0.41, 0.86, foliagePattern);
         float fringeWidth = 0.19 + 0.68 * dustPlume
           + 0.14 * sin(vRoadMetric.y * 1.87 + sin(vRoadMetric.y * 0.27));
@@ -166,7 +172,7 @@ function roadsideLighting(material: THREE.MeshStandardMaterial, dapple: THREE.Te
   }
   // Three caches shaders by function text, so distinguish the optional wear
   // samplers explicitly rather than letting an asphalt program shade paint.
-  material.customProgramCacheKey = () => details ? 'road-asphalt-3' : paint ? 'road-paint-3' : 'road-shade-3'
+  material.customProgramCacheKey = () => details ? 'road-asphalt-4' : paint ? 'road-paint-4' : 'road-shade-4'
   return material
 }
 

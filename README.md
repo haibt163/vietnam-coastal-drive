@@ -1,10 +1,10 @@
 # HẢI VÂN
 
-**Vietnam Coastal Drive · Milestone 02**
+**Vietnam Coastal Drive · Milestone 03**
 
-An original, browser-based scenic driving prototype inspired by the southern ascent of Hải Vân Pass above Đà Nẵng Bay. Follow a continuous 3 km mountain road through coastal slopes, tropical vegetation and a tight switchback to a fictional mountain lookout. The route and scenery are geographically inspired approximations.
+An original browser-based driving experience along 19.842 km of Hải Vân Pass. Drive from the coast above Đà Nẵng Bay, through forest and switchbacks to Hải Vân Quan, then descend towards Lăng Cô and Đầm Lập An lagoon. The route combines mapped road geometry with a smoothed driving profile and authored scenery.
 
-[Compare before and after in the local viewer](http://127.0.0.1:5173/screenshots/m02/index.html) once the development server is running. The [Milestone 02 report](docs/MILESTONE-02.md) covers the reference study, measurements, limitations and Owner review.
+[Milestone 03 route viewer](http://127.0.0.1:5173/screenshots/m03/) · [Milestone 02 comparison](http://127.0.0.1:5173/screenshots/m02/) · [Current engineering record](docs/MILESTONE-03-PROGRESS.md).
 
 ## Start on Windows
 
@@ -39,7 +39,7 @@ Open the URL printed by Vite, usually [http://127.0.0.1:5173/](http://127.0.0.1:
 | Esc | Pause / resume |
 | F | Fullscreen |
 
-Slow down before the sharp switchback. The final widened stopping area offers space to park and turn around. Audio is synthesized locally and starts after clicking Start drive.
+Slow down before the tight summit switchbacks. The lookout at 3 km and the following stops offer places to take in the view. Audio starts locally after clicking Start drive.
 
 ## Graphics
 

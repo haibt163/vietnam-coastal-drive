@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { isOpenVista } from '../route';
 import type { Route } from '../route';
 import type { Quality } from '../quality';
-import { southernAuthoredCoastX } from '../geography';
+import { shoreDistance, southernAuthoredCoastX, waterKindAt } from '../geography';
 import { createTerrainMaterials } from './terrain-material';
 
 export interface TerrainTile {
@@ -238,10 +238,11 @@ interface PendingJob {
 }
 
 type TerrainMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
+type OutcropMesh = THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
 
 interface ActiveJob {
   pending: PendingJob;
-  generator?: Generator<void, TerrainMesh | null, void>;
+  generator: Generator<void, TerrainMesh | null, void>;
 }
 
 const FAR_TILE = 1024;
@@ -316,12 +317,11 @@ function outcropGeometry() {
 }
 
 export function createTerrain(group: THREE.Group, route: Route, quality: Quality, canopyMap = canopyTexture()): TerrainSystem {
-  const { material, outcropMaterial } = createTerrainMaterials(quality, canopyMap);
+  const { material, farMaterial, outcropMaterial } = createTerrainMaterials(quality, canopyMap);
   const detailRect = { value: new THREE.Vector4(1e9, 1e9, -1e9, -1e9) };
-  const farMaterial = material.clone();
-  const compileBase = material.onBeforeCompile;
+  const compileBase = farMaterial.onBeforeCompile;
   const compileFar: typeof material.onBeforeCompile = (shader, renderer) => {
-    compileBase.call(material, shader, renderer);
+    compileBase.call(farMaterial, shader, renderer);
     shader.uniforms.uDetailRect = detailRect;
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>
@@ -344,7 +344,7 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
   const surface = plantingSurface(tiles);
   const detailMeshes = new Map<string, { info: TileInfo; mesh: THREE.Mesh }>();
   const farMeshes = new Map<string, THREE.Mesh>();
-  const outcropMeshes = new Map<number, THREE.InstancedMesh>();
+  const outcropMeshes = new Map<number, OutcropMesh | null>();
   const detailCache = new Map<string, TileInfo | null>();
   const farCache = new Map<string, FarInfo | null>();
   const edgeCache = new Map<string, number>();
@@ -530,6 +530,8 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
     geometry.computeBoundingSphere();
     const mesh: TerrainMesh = new THREE.Mesh(geometry, material);
     mesh.position.set(info.x, 0, info.z);
+    mesh.updateMatrix();
+    mesh.matrixAutoUpdate = false;
     mesh.receiveShadow = true;
     mesh.name = 'Detailed terrain tile';
     return mesh;
@@ -584,6 +586,8 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
     geometry.computeBoundingSphere();
     const mesh: TerrainMesh = new THREE.Mesh(geometry, farMaterial as THREE.MeshStandardMaterial);
     mesh.position.set(info.x, 0, info.z);
+    mesh.updateMatrix();
+    mesh.matrixAutoUpdate = false;
     mesh.receiveShadow = true;
     mesh.name = 'Far terrain chunk';
     return mesh;
@@ -596,19 +600,21 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
     outcropCenters.push({ x: p.x, z: p.z });
   }
 
-  function buildOutcropChunk(bin: number): THREE.InstancedMesh | null {
+  function* buildOutcropChunk(bin: number): Generator<void, OutcropMesh | null, void> {
     const start = bin * 256;
     const end = Math.min(route.length, start + 256);
     const random = seededRandom(Math.imul(bin + 1, 7919) ^ 91877);
     const matrices: THREE.Matrix4[] = [];
     const transform = new THREE.Object3D();
+    let stations = 0;
     for (let s = start + 4; s < end - 4; s += 3.8 + random() * 4) {
+      if (++stations % 8 === 0) yield;
       for (let piece = 0; piece < 2; piece++) {
         const p = route.at(s + random() * 3, -10.5 - random() * 9);
         const nearest = route.nearest(p.x, p.z);
         const distance = Math.hypot(p.x - nearest.point.x, p.z - nearest.point.z);
         if (nearest.offset >= 0 || distance < 7.5) continue;
-        const y = surface.height(p.x, p.z, route.terrainHeight(p.x, p.z));
+        const y = surface.height(p.x, p.z, () => route.terrainHeight(p.x, p.z));
         if (y < 2 || !route.isLand(p.x, p.z)) continue;
         const gx = (surface.height(p.x + 1.5, p.z, y) - surface.height(p.x - 1.5, p.z, y)) / 3;
         const gz = (surface.height(p.x, p.z + 1.5, y) - surface.height(p.x, p.z - 1.5, y)) / 3;
@@ -647,7 +653,7 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
   const center = new THREE.Vector3(0, 0, 0);
   let centerValid = false;
   let activeJob: ActiveJob | null = null;
-  let pending = new Map<string, PendingJob>();
+  const pending = new Map<string, PendingJob>();
   let pendingCenterX = Infinity, pendingCenterZ = Infinity;
   let pendingDirty = true;
   let activeRect: TileRect | null = null;
@@ -669,23 +675,19 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
   function applyActiveRect(rect: TileRect) {
     activeRect = rect;
     detailRect.value.set(rect.tx0 * TILE, rect.tz0 * TILE, (rect.tx1 + 1) * TILE, (rect.tz1 + 1) * TILE);
-    for (const [key, entry] of [...detailMeshes]) {
+    for (const [key, entry] of detailMeshes) {
       if (!inRect(entry.info.tx, entry.info.tz, rect)) removeDetailMesh(key);
     }
   }
   function maybeSwitchRect() {
-    if (!targetRect) return false;
+    if (!targetRect || sameRect(activeRect, targetRect)) return;
     for (let tz = targetRect.tz0; tz <= targetRect.tz1; tz++) {
       for (let tx = targetRect.tx0; tx <= targetRect.tx1; tx++) {
         const info = detailBaseInfo(tx, tz);
-        if (info && !detailMeshes.has(info.key)) return false;
+        if (info && !detailMeshes.has(info.key)) return;
       }
     }
-    if (!sameRect(activeRect, targetRect)) {
-      applyActiveRect(targetRect);
-      return true;
-    }
-    return false;
+    applyActiveRect(targetRect);
   }
 
   function addDetailMesh(info: TileInfo, mesh: TerrainMesh) {
@@ -716,18 +718,19 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
 
   function removeOutcrop(bin: number) {
     const mesh = outcropMeshes.get(bin);
-    if (!mesh) return;
-    group.remove(mesh);
-    mesh.dispose();
+    if (mesh) {
+      group.remove(mesh);
+      mesh.dispose();
+    }
     outcropMeshes.delete(bin);
   }
 
   function prune(radiusFar: number) {
-    for (const [key, mesh] of [...farMeshes]) {
+    for (const [key, mesh] of farMeshes) {
       const dist = Math.hypot(mesh.position.x + FAR_TILE / 2 - center.x, mesh.position.z + FAR_TILE / 2 - center.z);
       if (dist > radiusFar) removeFarMesh(key);
     }
-    for (const bin of [...outcropMeshes.keys()]) {
+    for (const bin of outcropMeshes.keys()) {
       const c = outcropCenters[bin];
       if (Math.hypot(c.x - center.x, c.z - center.z) > detailExtent + 210) removeOutcrop(bin);
     }
@@ -738,12 +741,13 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
     pendingDirty = false;
     pendingCenterX = center.x;
     pendingCenterZ = center.z;
-    pending = new Map();
+    pending.clear();
+    prune(retainFar);
     targetRect = currentTargetRect();
     for (let tz = targetRect.tz0; tz <= targetRect.tz1; tz++) {
       for (let tx = targetRect.tx0; tx <= targetRect.tx1; tx++) {
         const info = detailBaseInfo(tx, tz);
-        if (!info || detailMeshes.has(info.key)) continue;
+        if (!info || detailMeshes.has(info.key) || activeJob?.pending.info === info) continue;
         const dist = Math.hypot(info.x + TILE / 2 - center.x, info.z + TILE / 2 - center.z);
         pending.set('d:' + info.key, { kind: 'detail', key: 'd:' + info.key, dist, info });
       }
@@ -753,7 +757,7 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
     for (let cz = fz0; cz <= fz1; cz++) {
       for (let cx = fx0; cx <= fx1; cx++) {
         const far = farBaseInfo(cx, cz);
-        if (!far) continue;
+        if (!far || activeJob?.pending.far === far) continue;
         const dist = Math.hypot(far.x + FAR_TILE / 2 - center.x, far.z + FAR_TILE / 2 - center.z);
         if (dist > farRadius || farMeshes.has(far.key)) continue;
         pending.set('f:' + far.key, { kind: 'far', key: 'f:' + far.key, dist: dist + 180, far });
@@ -762,7 +766,7 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
     for (let bin = 0; bin < outcropBins; bin++) {
       const c = outcropCenters[bin];
       const dist = Math.hypot(c.x - center.x, c.z - center.z);
-      if (dist > detailExtent + 170 || outcropMeshes.has(bin)) continue;
+      if (dist > detailExtent + 170 || outcropMeshes.has(bin) || activeJob?.pending.bin === bin) continue;
       pending.set('o:' + bin, { kind: 'outcrop', key: 'o:' + bin, dist: dist + 90, bin });
     }
   }
@@ -779,15 +783,19 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
   function startJob(job: PendingJob): ActiveJob {
     if (job.kind === 'detail') return { pending: job, generator: buildDetailMesh(job.info!) };
     if (job.kind === 'far') return { pending: job, generator: buildFarMesh(job.far!) };
-    return { pending: job };
+    return { pending: job, generator: buildOutcropChunk(job.bin!) };
   }
 
-  function finishOutcrop(job: PendingJob) {
-    const bin = job.bin!;
-    const mesh = buildOutcropChunk(bin);
-    if (mesh) {
+  function finishJob(job: PendingJob, mesh: TerrainMesh | null) {
+    if (job.kind === 'outcrop') {
+      const outcrops = mesh as OutcropMesh | null;
+      if (outcrops) group.add(outcrops);
+      outcropMeshes.set(job.bin!, outcrops);
+    } else if (mesh && job.kind === 'detail') {
+      addDetailMesh(job.info!, mesh);
+    } else if (mesh) {
       group.add(mesh);
-      outcropMeshes.set(bin, mesh);
+      farMeshes.set(job.far!.key, mesh);
     }
   }
 
@@ -798,24 +806,12 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
         if (!next) return false;
         activeJob = startJob(next);
       }
-      const job = activeJob;
-      if (job.pending.kind === 'outcrop') {
-        finishOutcrop(job.pending);
-        activeJob = null;
-        continue;
-      }
-      const step = job.generator!.next();
+      const { pending: job, generator } = activeJob;
+      const step = generator.next();
       if (step.done) {
-        const mesh = step.value;
-        if (mesh) {
-          if (job.pending.kind === 'detail') addDetailMesh(job.pending.info!, mesh);
-          else {
-            group.add(mesh);
-            farMeshes.set(job.pending.far!.key, mesh);
-          }
-        }
+        finishJob(job, step.value);
         activeJob = null;
-        maybeSwitchRect();
+        return true;
       }
     }
     return true;
@@ -830,25 +826,11 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
         if (!next) break;
         activeJob = startJob(next);
       }
-      const job = activeJob;
-      if (job.pending.kind === 'outcrop') {
-        finishOutcrop(job.pending);
-        activeJob = null;
-        continue;
-      }
-      let step = job.generator!.next();
-      while (!step.done) step = job.generator!.next();
-      const mesh = step.value;
-      if (mesh) {
-        if (job.pending.kind === 'detail') addDetailMesh(job.pending.info!, mesh);
-        else {
-          group.add(mesh);
-          farMeshes.set(job.pending.far!.key, mesh);
-        }
-      }
+      const { pending: job, generator } = activeJob;
+      let step = generator.next();
+      while (!step.done) step = generator.next();
+      finishJob(job, step.value);
       activeJob = null;
-      if (maybeSwitchRect()) pendingDirty = true;
-      if (pendingDirty) { pendingDirty = false; pendingCenterX = Infinity; gatherWanted(); }
     }
     maybeSwitchRect();
   }
@@ -861,11 +843,10 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
     if (jump > 120) {
       activeJob = null;
       pending.clear();
-      for (const key of [...detailMeshes.keys()]) removeDetailMesh(key);
+      for (const key of detailMeshes.keys()) removeDetailMesh(key);
       activeRect = null;
       targetRect = null;
       detailRect.value.set(1e9, 1e9, -1e9, -1e9);
-      prune(retainFar);
       pendingDirty = true;
     }
   }
@@ -874,19 +855,16 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
     tiles,
     surface,
     update(position, budgetMs = 5) {
-      setCenter(position);
-      prune(retainFar);
-      gatherWanted();
       const deadline = performance.now() + Math.max(0.5, budgetMs);
+      setCenter(position);
+      gatherWanted();
       // Finish at most to the frame budget; one generator row is the quantum.
       if (activeJob || pending.size) advanceJob(deadline);
       maybeSwitchRect();
     },
     flush(position) {
       setCenter(position);
-      prune(retainFar);
       completeAll();
-      maybeSwitchRect();
     },
     dispose() {
       activeJob = null;
@@ -915,8 +893,10 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
       return true;
     },
     stats() {
+      let outcrops = 0;
+      for (const mesh of outcropMeshes.values()) outcrops += Number(mesh !== null);
       return {
-        detail: detailMeshes.size, far: farMeshes.size, outcrops: outcropMeshes.size,
+        detail: detailMeshes.size, far: farMeshes.size, outcrops,
         pending: pending.size, queued: activeJob !== null,
       };
     },
@@ -924,7 +904,8 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
 }
 
 // Broad distant landforms give the bay a layered, naturally uneven horizon.
-function headland(cx: number, cz: number, rx: number, rz: number, height: number, seed: number, canopy: THREE.Texture) {
+function headland(cx: number, cz: number, rx: number, rz: number, height: number, seed: number, canopy: THREE.Texture,
+  followShore = false) {
   const steps = 64;
   const vertices: number[] = [];
   const indices: number[] = [];
@@ -954,7 +935,11 @@ function headland(cx: number, cz: number, rx: number, rz: number, height: number
         + noise(u * 7 + seed, v * 4) * 2));
       const detail = 0.38 + branch * 0.33 + rib * 0.11
         + noise(u * 5 + seed, v * 5 + 9) * 0.37;
-      const y = envelope ** 1.25 * height * detail - 10;
+      // The silhouettes beyond Lăng Cô use the same shoreline as the
+      // playable ground. Keep the opposite lagoon bank low near water.
+      const shoreline = !followShore ? 1 : waterKindAt(cx + x, cz + z) === 'land'
+        ? THREE.MathUtils.smoothstep(shoreDistance(cx + x, cz + z), 50, 330) : 0;
+      const y = envelope ** 1.25 * height * detail * shoreline - 10;
       vertices.push(x, y, z);
       uvs.push((cx + x) / 128, (cz + z) / 128);
       color.copy(forest).lerp(ridges, noise(u * 12 + seed, v * 12) * 0.78);
@@ -987,6 +972,8 @@ export function createDistantLand(group: THREE.Group, canopy = canopyTexture()) 
   group.add(headland(-2850, 1100, 2200, 3200, 780, 34, canopy));
   group.add(headland(-1600, 5600, 2200, 2700, 730, 58, canopy));
   group.add(headland(-3400, -2400, 2200, 2800, 640, 18, canopy));
+  group.add(headland(-9950, 14450, 1600, 3100, 560, 14, canopy, true));
+  group.add(headland(-9450, 16900, 2000, 1430, 445, 32, canopy, true));
 }
 
 export function createDistantCity(group: THREE.Group, route: Route) {

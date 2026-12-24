@@ -3,7 +3,8 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 export interface Vehicle {
   group: THREE.Group;
-  update(speed: number, steer: number, braking: boolean, dt: number, pitch: number, roll: number, shade: number): void;
+  cabin: THREE.Group;
+  update(speed: number, steer: number, braking: boolean, dt: number, grade: number, pitch: number, roll: number, shade: number): void;
 }
 
 const wheelRadius = 0.34;
@@ -360,9 +361,11 @@ function instrumentDisplay(): { material: THREE.MeshStandardMaterial; update(spe
 
 export function createVehicle(): Vehicle {
   const group = new THREE.Group();
+  const axleFrame = new THREE.Group();
   const body = new THREE.Group();
   group.name = 'Coastal tourer';
-  group.add(body);
+  group.add(axleFrame);
+  axleFrame.add(body);
   const paint = new THREE.MeshPhysicalMaterial({ color: '#a5503b', metalness: 0.30, roughness: 0.25, clearcoat: 0.9, clearcoatRoughness: 0.10 });
   const pigment = paint.color.clone();
   const trim = standard('#202528', 0.7);
@@ -513,11 +516,11 @@ export function createVehicle(): Vehicle {
   mesh(body, new THREE.PlaneGeometry(0.46, 0.115), plate, 0, 0.581, 2.224);
   const rearPlate = mesh(body, new THREE.PlaneGeometry(0.46, 0.115), plate, 0, 0.555, -2.224);
   rearPlate.rotation.y = Math.PI;
-  const wheels = wheelPositions.flatMap(z => [-0.85, 0.85].map(x => makeWheel(body, x, z, rubber, alloy, trim, brakeDisc)));
+  const wheels = wheelPositions.flatMap(z => [-0.85, 0.85].map(x => makeWheel(axleFrame, x, z, rubber, alloy, trim, brakeDisc)));
   let rotation = 0;
   return {
-    group,
-    update(speed, steer, braking, dt, pitch, roll, shade) {
+    group, cabin: body,
+    update(speed, steer, braking, dt, grade, pitch, roll, shade) {
       paint.color.copy(pigment).multiplyScalar(1 - 0.42 * shade);
       glass.envMapIntensity = 2.3 - 0.62 * shade;
       rotation = (rotation + speed / wheelRadius * dt) % (2 * Math.PI);
@@ -527,6 +530,7 @@ export function createVehicle(): Vehicle {
       }
       steeringWheel.rotation.z = -steer * 4.5;
       display.update(speed);
+      axleFrame.rotation.x = grade;
       body.rotation.x = pitch;
       body.rotation.z = roll;
       rearLight.emissiveIntensity = braking ? 2.4 : 0.26;

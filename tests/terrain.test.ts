@@ -194,6 +194,26 @@ test('streaming updates load ahead incrementally and unload memory behind', () =
   }
 })
 
+test('detail mesh and nearest projection cover the northern turnaround shoulder', () => {
+  const group = new THREE.Group()
+  const terrain = createTerrain(group, route, 'low')
+  terrain.flush(route.at(route.length, 0))
+  try {
+    for (const offset of [-4, 4, 9, route.rightEdge(route.length)]) {
+      const spot = route.at(route.length, offset)
+      const nearest = route.nearest(spot.x, spot.z)
+      assert.ok(Math.abs(nearest.offset - offset) < 0.07, `Endpoint offset lost at ${offset} m`)
+      const ground = terrain.surface.height(spot.x, spot.z, NaN)
+      const clearance = spot.y - ground
+      assert.ok(clearance > 0.015 && clearance < 0.72,
+        `Endpoint surface clearance is ${clearance} m at offset ${offset}`)
+    }
+    assert.ok(checkRoadClearance(terrain, group, route.length - 80, 65) > 100)
+  } finally {
+    terrain.dispose()
+  }
+})
+
 test('distant landform meshes have finite vertices and bounding spheres', () => {
   const group = new THREE.Group()
   createDistantLand(group)

@@ -15,7 +15,16 @@ Last updated: 2026-12-24 (engineering takeover in progress).
 
 - **VERIFIED** — `npx.cmd tsx --test tests/simulation.test.ts` passed 11/11. The car uses progressive pedal response and speed-sensitive steering, with grade-dependent gravity and cruise, a combined tyre grip limit, resistance, engine braking and constrained pitch and roll. The existing tyre, engine, wind and coastal sounds respond to cornering and location. Full fixed-step runs reached both ends with zero contacts. Binary steering and pedal inputs negotiated the 9.01 m centreline hairpin in both directions.
 - See [M03 driving measurements](M03-DRIVING.md) for the controlled acceleration, braking, gradient and cornering checks. Camera and sound integration are being verified in the rendered browser.
-- **Current stage** — Integrate streaming, route landmarks, camera mounts and directional HUD, then verify the integrated build and record rendered evidence. The dev server is on `http://127.0.0.1:5173/`.
+- **Latest verified remote checkpoint before integration** — `c0fdcef41435ac431ff453eb40251e3af1bc82b1` carries the handling changes and measurement fixture.
+
+## World and streaming integration
+
+- Added an original Hải Vân Quan, Vietnamese signs and distance posts, coastal railway, northern scenery and café, lagoon-specific water, and a paved turnaround at Lăng Cô. The old lookout is an intermediate stop with the M02 centreline preserved. The HUD follows route sections and heading, and the hood and driver views mount to the chassis. Chase clearance samples rendered terrain under the smoothed camera boom.
+- **VERIFIED** — Comparative Node probes kept nearest-road and capped shoreline results identical at 9,615 positions. Summit Low cold terrain and vegetation flush dropped from 6.84 to 3.35 s in the same headless probe. Shoreline and projection searches, redundant outcrop jobs and repeated instance uploads were reduced. The far foliage batch retains the previous silhouettes and atlas textures. It uses one draw per occupied block for the three distant species. The coast source subset is tracked under `data/`. The generator reproduces the existing runtime polygons with no source diff.
+- **FAILED in intermediate run** — Batching recovered 54.71 FPS average and a 41 FPS minimum rolling second in the matched 35 s Low test, at 198 calls and 396,822 triangles. The measured 19.28 FPS 1% low was 0.72 FPS below target. The isolated pre-batch run had 243 calls and 14.31 FPS 1% low. The final integrated shaders and expanded scenic work require separate measurements.
+- **VERIFIED** — 475.04 m modeled summit at 10,002 m. Follow-up 30 m SRTM data returned 484 m along the fitted road and 489 m at the gate. The municipal pass estimate is approximately 500 m. The grade-capped driving profile is retained as a gameplay approximation. See [asset and geographical notes](ASSETS.md).
+- **VERIFIED** — Integrated `npm.cmd run typecheck`, `npm.cmd test` (24/24) and `npm.cmd run build` pass. Vite output is 690.37 kB main JS, 201.59 kB gzip, with the existing chunk-size warning. The browser controls test passed, including north and south finish notices, the keyboard turnaround at Lăng Cô, southbound recovery, both directions of cruise on the southern grade, preset changes and the running audio context.
+- **Current stage** — Full browser regression and rendered capture, followed by matched benchmarks, continuous rendered traversal and final evidence delivery. The dev server is on `http://127.0.0.1:5173/`.
 
 ## Handover checkpoint — full-route simulation tests verified
 

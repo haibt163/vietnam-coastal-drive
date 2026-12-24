@@ -111,7 +111,7 @@ function buildWaterMapData() {
   for (let i = 0; i < size * size; i++) {
     const o = oceanMask[i * 4] > 127;
     const l = lagoonMask[i * 4] > 127;
-    ocean[i] = o ? 1 : 0;
+    ocean[i] = o && !l ? 1 : 0;
     lagoon[i] = l ? 1 : 0;
     water[i] = o || l ? 1 : 0;
   }
@@ -258,8 +258,7 @@ export function createWater(group: THREE.Group, route: Route, quality: Quality) 
         // The land mask is authoritative: discard any fragment the 2D map
         // marks as land, independent of mesh height or streaming state.
         if (field.r + field.g < 0.45) discard;
-        float ocean = clamp(field.r, 0.0, 1.0);
-        float lagoon = clamp(field.g, 0.0, 1.0);
+        float ocean = field.r / (field.r + field.g);
         float signedShore = (field.b - 0.5) * 256.0;
         float waterDepth = max(0.0, -signedShore);
         vec3 eye = cameraPosition - vWorld;
@@ -273,13 +272,14 @@ export function createWater(group: THREE.Group, route: Route, quality: Quality) 
         vec3 chop = texture2D(uWaves, vec2(p.x + 0.37 * p.y, p.y - 0.37 * p.x) / 23.0 +
           uTime * vec2(0.04, -0.014)).rgb - 0.5;
         float wind = 0.56 + 0.69 * shelf.g;
-        float waveAmp = mix(0.11, 0.23, ocean) * (0.75 + 0.35 * uDetail);
+        float waveAmp = mix(0.075, 0.23, ocean) * (0.75 + 0.35 * uDetail);
         vec2 slope = (swell.xy * 0.14 + chop.xy * 0.13 * uDetail) * wind * waveAmp / 0.14;
         vec3 normal = normalize(vec3(0.0, 1.0, 0.0) - vec3(slope.x, 0.0, slope.y));
         float sandbars = shelf.b;
-        float depthMix = smoothstep(0.0, 58.0, waterDepth + 34.0 * (sandbars - 0.5) + 8.0 * swell.x);
-        vec3 shallow = mix(vec3(0.105, 0.310, 0.235), vec3(0.035, 0.255, 0.235), ocean);
-        vec3 deep = mix(vec3(0.028, 0.155, 0.145), vec3(0.008, 0.075, 0.142), ocean);
+        float depthMix = smoothstep(0.0, mix(108.0, 58.0, ocean),
+          waterDepth + 34.0 * (sandbars - 0.5) + 8.0 * swell.x);
+        vec3 shallow = mix(vec3(0.124, 0.286, 0.187), vec3(0.035, 0.255, 0.235), ocean);
+        vec3 deep = mix(vec3(0.045, 0.156, 0.119), vec3(0.008, 0.075, 0.142), ocean);
         vec3 base = mix(shallow, deep, depthMix);
         base *= 0.85 + 0.25 * sandbars + 0.11 * swell.z + 0.12 * chop.z;
         // Grazing angles reflect pale sky, steeper ones reveal the shelf.
@@ -297,7 +297,7 @@ export function createWater(group: THREE.Group, route: Route, quality: Quality) 
         float breaker2 = waterDepth - (8.5 + 3.0 * shelf.g + 2.2 * swell.x);
         foam += 0.46 * (1.0 - smoothstep(0.0, 2.2 + fwidth(breaker2), abs(breaker2)))
           * smoothstep(0.16, 0.72, chop.z);
-        foam *= smoothstep(0.0, 3.5, waterDepth + 1.4);
+        foam *= mix(0.13, 1.0, ocean) * smoothstep(0.0, 3.5, waterDepth + 1.4);
         color = mix(color, vec3(0.62, 0.73, 0.69), clamp(foam, 0.0, 0.9));
         gl_FragColor = vec4(color, 1.0);
         #include <tonemapping_fragment>
@@ -366,10 +366,10 @@ export function createBoats(group: THREE.Group, route: Route, quality: Quality) 
   // and fishing craft inside Đầm Lập An lagoon.
   const positions: [number, number][] = [
     [350, 260], [480, 600], [720, 1050], [1100, 1600],
-    [-2400, 13100], [-5600, 12600], [-1700, 14200], [-500, 14800],
+    [-2400, 13100], [-4600, 11870], [-1700, 14200], [-500, 14800],
     [520, 1900], [-6800, 13400], [-3200, 15100], [-4700, 12450], [1500, 2300],
   ];
-  const counts: Record<Quality, number> = { low: 5, medium: 8, high: 13 };
+  const counts: Record<Quality, number> = { low: 6, medium: 8, high: 13 };
   for (let i = 0; i < Math.min(counts[quality], positions.length); i++) {
     const boat = new THREE.Group();
     const body = new THREE.Mesh(hull, i % 2 ? turquoise : blue);

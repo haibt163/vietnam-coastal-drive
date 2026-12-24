@@ -13,6 +13,7 @@ export interface EnvironmentStats {
 export interface Environment {
   update(time: number, position: THREE.Vector3): void;
   flush(position: THREE.Vector3): void;
+  groundHeight(x: number, z: number): number | null;
   dispose(): void;
   stats(): EnvironmentStats;
 }
@@ -37,6 +38,7 @@ export function createEnvironment(scene: THREE.Object3D, route: Route, quality: 
   const last = new THREE.Vector3(Infinity, 0, Infinity);
   const ahead = new THREE.Vector3();
   const center = new THREE.Vector3();
+  const vegetationCenter = new THREE.Vector3();
   let hasPosition = false;
 
   function flush(position: THREE.Vector3) {
@@ -78,9 +80,14 @@ export function createEnvironment(scene: THREE.Object3D, route: Route, quality: 
       last.copy(position);
       center.set(position.x + ahead.x, 0, position.z + ahead.z);
       terrain.update(center, terrainBudget);
-      vegetation.update(center, vegetationBudget);
+      vegetationCenter.copy(position).addScaledVector(ahead, 0.55);
+      vegetation.update(position, vegetationBudget, vegetationCenter);
     },
     flush,
+    groundHeight(x, z) {
+      const height = terrain.surface.height(x, z, NaN);
+      return Number.isFinite(height) ? height : null;
+    },
     dispose() {
       group.removeFromParent();
       terrain.dispose();
