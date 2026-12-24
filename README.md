@@ -6,6 +6,8 @@ An original browser-based driving experience along 19.842 km of Hải Vân Pass.
 
 [Milestone 03 route viewer](http://127.0.0.1:5173/screenshots/m03/) · [Milestone 02 comparison](http://127.0.0.1:5173/screenshots/m02/) · [Current engineering record](docs/MILESTONE-03-PROGRESS.md).
 
+[Playtesting guide and feedback checklist](docs/M03-PLAYTEST.md).
+
 ## Start on Windows
 
 1. Install [Node.js 22 LTS](https://nodejs.org/), including npm.
