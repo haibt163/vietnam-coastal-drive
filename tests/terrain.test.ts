@@ -194,6 +194,33 @@ test('streaming updates load ahead incrementally and unload memory behind', () =
   }
 })
 
+test('streaming bounds old detail tiles and keeps distant terrain when travelling ahead of the queue', () => {
+  const group = new THREE.Group()
+  const terrain = createTerrain(group, route, 'low')
+  terrain.flush(route.at(3600))
+  let peakDetail = 0
+  let minFar = Infinity
+  let queuedUpdates = 0
+  try {
+    // Publishing stays limited to one mesh per update even with a generous
+    // time budget. Advancing many metres between updates keeps targets moving
+    // before their entire detail square can finish.
+    for (let station = 3648; station <= 16400; station += 48) {
+      terrain.update(route.at(station + 110), Infinity, route.at(station))
+      const stats = terrain.stats()
+      peakDetail = Math.max(peakDetail, stats.detail)
+      minFar = Math.min(minFar, stats.far)
+      queuedUpdates += Number(stats.pending > 0)
+    }
+    assert.ok(queuedUpdates > 150, 'The test must keep the streaming queue under pressure')
+    assert.ok(peakDetail <= 98, `Expected at most two Low detail squares, got ${peakDetail} tiles`)
+    assert.ok(minFar > 0, 'Coarse terrain must remain resident while detailed chunks are loading')
+  } finally {
+    terrain.dispose()
+    disposeMeshes(group)
+  }
+})
+
 test('detail mesh and nearest projection cover the northern turnaround shoulder', () => {
   const group = new THREE.Group()
   const terrain = createTerrain(group, route, 'low')

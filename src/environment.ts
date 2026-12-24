@@ -79,7 +79,7 @@ export function createEnvironment(scene: THREE.Object3D, route: Route, quality: 
       }
       last.copy(position);
       center.set(position.x + ahead.x, 0, position.z + ahead.z);
-      terrain.update(center, terrainBudget);
+      terrain.update(center, terrainBudget, position);
       vegetationCenter.copy(position).addScaledVector(ahead, 0.55);
       vegetation.update(position, vegetationBudget, vegetationCenter);
     },

@@ -203,7 +203,7 @@ export interface TerrainStats {
 export interface TerrainSystem {
   tiles: TerrainTile[];
   surface: PlantingSurface;
-  update(position: THREE.Vector3, budgetMs?: number): void;
+  update(position: THREE.Vector3, budgetMs?: number, driverPosition?: THREE.Vector3): void;
   flush(position?: THREE.Vector3): void;
   dispose(): void;
   isAreaReady(x0: number, z0: number, x1: number, z1: number): boolean;
@@ -231,6 +231,7 @@ interface FarInfo {
 interface PendingJob {
   kind: 'detail' | 'far' | 'outcrop';
   key: string;
+  priority: number;
   dist: number;
   info?: TileInfo;
   far?: FarInfo;
@@ -657,6 +658,7 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
 
   interface TileRect { tx0: number; tz0: number; tx1: number; tz1: number }
   const center = new THREE.Vector3(0, 0, 0);
+  const driver = new THREE.Vector3();
   let centerValid = false;
   let activeJob: ActiveJob | null = null;
   const pending = new Map<string, PendingJob>();
@@ -749,13 +751,24 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
     pendingCenterZ = center.z;
     pending.clear();
     prune(retainFar);
-    targetRect = currentTargetRect();
-    for (let tz = targetRect.tz0; tz <= targetRect.tz1; tz++) {
-      for (let tx = targetRect.tx0; tx <= targetRect.tx1; tx++) {
+    const nextRect = currentTargetRect();
+    if (!sameRect(targetRect, nextRect)) {
+      const needed = ({ tx, tz }: TileInfo) => inRect(tx, tz, nextRect) || (activeRect !== null && inRect(tx, tz, activeRect));
+      // Keep the displayed square until its replacement is ready. Discard
+      // tiles from abandoned targets even when no new square has finished.
+      for (const [key, entry] of detailMeshes) if (!needed(entry.info)) removeDetailMesh(key);
+      if (activeJob?.pending.info && !needed(activeJob.pending.info)) activeJob = null;
+    }
+    targetRect = nextRect;
+    for (let tz = nextRect.tz0; tz <= nextRect.tz1; tz++) {
+      for (let tx = nextRect.tx0; tx <= nextRect.tx1; tx++) {
         const info = detailBaseInfo(tx, tz);
         if (!info || detailMeshes.has(info.key) || activeJob?.pending.info === info) continue;
-        const dist = Math.hypot(info.x + TILE / 2 - center.x, info.z + TILE / 2 - center.z);
-        pending.set('d:' + info.key, { kind: 'detail', key: 'd:' + info.key, dist, info });
+        const cx = info.x + TILE / 2, cz = info.z + TILE / 2;
+        const driverDistance = Math.hypot(cx - driver.x, cz - driver.z);
+        const priority = driverDistance < TILE * 1.5 ? 0 : 2;
+        const dist = priority === 0 ? driverDistance : Math.hypot(cx - center.x, cz - center.z);
+        pending.set('d:' + info.key, { kind: 'detail', key: 'd:' + info.key, priority, dist, info });
       }
     }
     const fx0 = Math.floor((center.x - farRadius) / FAR_TILE), fx1 = Math.floor((center.x + farRadius) / FAR_TILE);
@@ -766,21 +779,25 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
         if (!far || activeJob?.pending.far === far) continue;
         const dist = Math.hypot(far.x + FAR_TILE / 2 - center.x, far.z + FAR_TILE / 2 - center.z);
         if (dist > farRadius || farMeshes.has(far.key)) continue;
-        pending.set('f:' + far.key, { kind: 'far', key: 'f:' + far.key, dist: dist + 180, far });
+        const driverDistance = Math.hypot(far.x + FAR_TILE / 2 - driver.x, far.z + FAR_TILE / 2 - driver.z);
+        // Coarse coverage must arrive before speculative detail, otherwise
+        // rapid travel can exhaust the visible distant landscape.
+        const priority = driverDistance < FAR_TILE * 2 ? 1 : 2;
+        pending.set('f:' + far.key, { kind: 'far', key: 'f:' + far.key, priority, dist: dist + 180, far });
       }
     }
     for (let bin = 0; bin < outcropBins; bin++) {
       const c = outcropCenters[bin];
       const dist = Math.hypot(c.x - center.x, c.z - center.z);
       if (dist > detailExtent + 170 || outcropMeshes.has(bin) || activeJob?.pending.bin === bin) continue;
-      pending.set('o:' + bin, { kind: 'outcrop', key: 'o:' + bin, dist: dist + 90, bin });
+      pending.set('o:' + bin, { kind: 'outcrop', key: 'o:' + bin, priority: 2, dist: dist + 90, bin });
     }
   }
 
   function pickNearest(): PendingJob | null {
     let best: PendingJob | null = null;
     for (const job of pending.values()) {
-      if (!best || job.dist < best.dist) best = job;
+      if (!best || job.priority < best.priority || (job.priority === best.priority && job.dist < best.dist)) best = job;
     }
     if (best) pending.delete(best.key);
     return best;
@@ -860,8 +877,9 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
   return {
     tiles,
     surface,
-    update(position, budgetMs = 5) {
+    update(position, budgetMs = 5, driverPosition = position) {
       const deadline = performance.now() + Math.max(0.5, budgetMs);
+      driver.copy(driverPosition);
       setCenter(position);
       gatherWanted();
       // Finish at most to the frame budget; one generator row is the quantum.
@@ -869,6 +887,7 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
       maybeSwitchRect();
     },
     flush(position) {
+      if (position) driver.copy(position);
       setCenter(position);
       completeAll();
     },
