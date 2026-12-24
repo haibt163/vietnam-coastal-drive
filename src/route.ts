@@ -159,16 +159,33 @@ export class Route {
     const detail = 3.3 * Math.sin(x / 42 + z / 57) + 1.7 * Math.sin(z / 21 - x / 29)
     const upland = Math.max(0, crossSection.x - x)
     const seaFraction = clamp((x - crossSection.x) / (coast - crossSection.x), 0, 1)
-    const baseHeight = crossSection.y * (1 - 0.88 * smoothstep(0, -550, z))
-    // The outer slope leads continuously down to the coast. Beyond the
-    // uphill cut, several overlapping ridges create a forested mountainside.
-    const ridge = 0.42 + 0.10 * Math.sin(z / 220 + x / 420) + 0.08 * Math.sin(z / 85 - x / 130)
+    // The final turnout sits on a natural spur. Terrain beyond the rail
+    // descends towards the bay so the lookout overlooks the sea.
+    const end = this.points[this.points.length - 1]
+    const endForward = (x - end.x) * Math.sin(end.heading) + (z - end.z) * Math.cos(end.heading)
+    const endSide = (x - end.x) * Math.cos(end.heading) - (z - end.z) * Math.sin(end.heading)
+    const endDescent = Math.min(crossSection.y * 0.84, Math.max(0, endForward - 4) * 1.42)
+      * smoothstep(4, 11, endForward) * (1 - smoothstep(32, 155, Math.abs(endSide)))
+      * smoothstep(end.z - 105, end.z - 18, z)
+    const baseHeight = crossSection.y * (1 - 0.88 * smoothstep(0, -550, z)) - endDescent
+    // Warped, interlocking spurs descend towards the sea, with narrower
+    // drainage gullies incised along their folds. Keep broad relief well
+    // outside the graded road corridor.
+    const ridge = 0.38 + 0.15 * Math.sin(z / 220 + x / 420)
+      + 0.09 * Math.sin(z / 85 - x / 130)
+    const fold = z / 57 + x / 160 + 1.25 * Math.sin(z / 210 - x / 130)
+    const ravine = 23 * Math.pow(Math.max(0, Math.cos(fold)), 6)
+      + 9 * Math.pow(Math.max(0, Math.cos(z / 27 + x / 115 + Math.sin(z / 93))), 5)
+    const roughness = 2.2 * Math.sin(x / 9 + z / 13)
+      + 1.1 * Math.sin(x / 3.7 - z / 6.1 + Math.sin(z / 12))
     const hillHeight = baseHeight + upland * ridge
       + 55 * Math.sin(upland / 195) * smoothstep(12, 155, upland)
       + detail * smoothstep(12, 48, upland)
       + 30 * Math.sin(z / 260 + x / 175) * smoothstep(65, 270, upland)
-    const slopeHeight = baseHeight * (1 - Math.pow(seaFraction, 0.9))
-      + detail * Math.sin(seaFraction * Math.PI) * 0.45
+      + (roughness - ravine) * smoothstep(24, 140, upland)
+    const slopeHeight = Math.max(baseHeight * 0.14 * (1 - seaFraction),
+      baseHeight * (1 - Math.pow(seaFraction, 0.9))
+      + (detail * 0.45 + roughness * 0.8 - ravine * 0.19) * Math.sin(seaFraction * Math.PI))
     const natural = x > coast ? Math.max(-32, (coast - x) * 0.16)
       : x < crossSection.x ? hillHeight : slopeHeight
     const candidates = this.cells.get(`${Math.floor(x / cellSize)},${Math.floor(z / cellSize)}`)
@@ -180,8 +197,31 @@ export class Route {
     const beyond = Math.max(0, Math.abs(offset) - edge)
     const seawardSlope = clamp(point.y / Math.max(35, this.coastX(point.z) - point.x)
       / Math.max(0.48, Math.cos(point.heading)), 0.12, 1.3)
+    // Roadside cuts are interrupted by spurs of exposed weathered rock.
+    // Relief starts beyond the drainage/shoulder, leaving the pavement
+    // cross-section and the existing retaining-wall footprint intact.
+    const cutPatch = Math.max(
+      smoothstep(400, 470, distance) * (1 - smoothstep(580, 690, distance)),
+      smoothstep(960, 1040, distance) * (1 - smoothstep(1170, 1240, distance)),
+      smoothstep(1410, 1480, distance) * (1 - smoothstep(1630, 1760, distance)),
+      smoothstep(2180, 2280, distance) * (1 - smoothstep(2420, 2520, distance)),
+    );
+    const cutToe = 3.1 + 1.15 * Math.sin(distance / 14) + 0.50 * Math.sin(distance / 4.7)
+    const fractures = 1.55 * Math.sin(distance / 5.8 + beyond / 4.7 + Math.sin(distance / 13))
+      + 0.84 * Math.sin(distance / 2.3 - beyond / 2.8)
+    const cutHeight = offset < 0
+      ? cutPatch * (6.5 + 2.5 * Math.sin(distance / 19) + Math.sin(distance / 6.4) + fractures)
+        * smoothstep(cutToe, cutToe + 4.7 + 2.0 * Math.sin(distance / 11) ** 2, beyond)
+        * (1 - 0.70 * smoothstep(9, 27, beyond))
+      : 0
+    const drainClearance = offset < 0
+      ? 0.24 * smoothstep(4.15, 5.40, -offset) * (1 - smoothstep(6.3, 8.5, -offset))
+      : 0
+    const lookoutDrop = distance >= this.length - 0.1 ? endDescent : 0
     const local = point.y - 0.24 + beyond * (offset > 0 ? -seawardSlope : 0.65)
       + detail * smoothstep(7, 28, beyond) * 0.25
+      + cutHeight + roughness * smoothstep(4, 21, beyond) * (offset < 0 ? 0.8 : 0.4)
+      - drainClearance - lookoutDrop
     return lerp(local, natural, smoothstep(edge + 5, 72, radius))
   }
 }

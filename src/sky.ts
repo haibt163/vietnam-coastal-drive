@@ -1,52 +1,65 @@
 import * as THREE from 'three'
 
-export function createSky(scene: THREE.Scene, sunDirection: THREE.Vector3) {
+// The panorama contains just the upper hemisphere. Match the brightest cloud
+// gap to the key light and blend the bottom into the same air as distant land.
+export const sunlight = new THREE.Vector3(0.59, 0.74, -0.32).normalize()
+export const horizon = 0xb6cdd7
+
+// Coastal humidity softens nearby forest contrast before the exponential
+// distance fog takes over. Apply in the vertex stage, in view-space metres.
+export const coastalMist = `
+  #include <fog_vertex>
+  #ifdef USE_FOG
+    vFogDepth = sqrt(max(0., vFogDepth * (vFogDepth + 1700.)));
+  #endif
+`
+
+export function createSky(scene: THREE.Scene) {
+  const skyMap = new THREE.TextureLoader().load('/sky/kloofendal.jpg')
+  skyMap.colorSpace = THREE.SRGBColorSpace
+  skyMap.wrapS = THREE.RepeatWrapping
   const sky = new THREE.Mesh(
-    new THREE.SphereGeometry(3900, 32, 20),
+    new THREE.SphereGeometry(1, 32, 20),
     new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
-      fog: false,
-      uniforms: { sunDirection: { value: sunDirection.clone().normalize() } },
+      toneMapped: false,
+      uniforms: {
+        sky: { value: skyMap },
+        haze: { value: new THREE.Color(horizon) },
+        azimuth: { value: 0.598 - Math.atan2(sunlight.z, sunlight.x) / (2 * Math.PI) },
+      },
       vertexShader: `
-        varying vec3 vDirection;
+        varying vec3 direction;
         void main() {
-          vDirection = position;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          direction = position;
+          vec4 clip = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          gl_Position = clip.xyww;
         }
       `,
       fragmentShader: `
-        uniform vec3 sunDirection;
-        varying vec3 vDirection;
-        float hash(vec2 p) { return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
-        float noise(vec2 p) {
-          vec2 i=floor(p), f=fract(p);
-          f=f*f*(3.0-2.0*f);
-          return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
-        }
+        uniform sampler2D sky;
+        uniform vec3 haze;
+        uniform float azimuth;
+        varying vec3 direction;
         void main() {
-          vec3 d=normalize(vDirection);
-          float h=max(0.0,d.y);
-          vec3 sky=mix(vec3(0.55,0.70,0.80),vec3(0.055,0.26,0.54),pow(h,0.48));
-          float glow=pow(max(0.0,dot(d,sunDirection)),10.0);
-          sky+=vec3(0.22,0.15,0.08)*glow;
-          float disc=smoothstep(0.99965,0.99991,dot(d,sunDirection));
-          sky+=vec3(1.5,1.1,0.66)*disc;
-          if(h>0.025) {
-            vec2 p=d.xz/max(0.12,h)*1.45+vec2(4.2,1.8);
-            float n=noise(p)*0.59+noise(p*2.7)*0.28+noise(p*6.2)*0.13;
-            float c=smoothstep(0.56,0.82,n)*smoothstep(0.035,0.28,h)*0.68;
-            sky=mix(sky,vec3(0.88,0.89,0.84),c);
-          }
-          gl_FragColor=vec4(sky,1.0);
-          #include <tonemapping_fragment>
+          vec3 d = normalize(direction);
+          float elevation = asin(clamp(d.y, 0.0, 1.0)) * 0.63662;
+          vec2 uv = vec2(atan(d.z,d.x) * 0.159155 + azimuth, elevation);
+          // Seam-safe gradients across the wrapped longitude.
+          vec2 dx = dFdx(uv), dy = dFdy(uv);
+          dx.x -= round(dx.x);
+          dy.x -= round(dy.x);
+          vec3 clouds = textureGrad(sky, uv, dx, dy).rgb;
+          float humidity = 0.12 + 0.88 * exp(-elevation * 11.0);
+          gl_FragColor = vec4(mix(clouds * vec3(1.04,1.16,1.07), haze, humidity), 1.0);
           #include <colorspace_fragment>
         }
       `,
     })
   )
   sky.frustumCulled = false
-  sky.renderOrder = -100
+  sky.renderOrder = 100 // Let opaque surfaces reject covered sky pixels.
   scene.add(sky)
   return sky
 }

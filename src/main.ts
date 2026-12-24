@@ -1,12 +1,14 @@
 import * as THREE from 'three'
 import { createEnvironment } from './environment'
 import { createRoad } from './road'
+import { roadShade } from './road-materials'
 import { Route, clamp, wrapAngle } from './route'
 import { Simulation, type DriveInput } from './simulation'
 import { createVehicle } from './vehicle'
+import { createCarShadow } from './car-shadow'
 import { DriveAudio } from './audio'
 import { qualitySettings, type Quality } from './quality'
-import { createSky } from './sky'
+import { createSky, horizon, sunlight } from './sky'
 import { mountUI, element, show, showQuality } from './ui'
 import './style.css'
 
@@ -30,55 +32,59 @@ function main() {
   const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
   renderer.outputColorSpace = THREE.SRGBColorSpace
   renderer.toneMapping = THREE.ACESFilmicToneMapping
-  renderer.toneMappingExposure = 1.12
+  renderer.toneMappingExposure = 1
   renderer.shadowMap.type = THREE.PCFSoftShadowMap
   renderer.shadowMap.autoUpdate = false
   element('view').appendChild(renderer.domElement)
   const scene = new THREE.Scene()
-  scene.background = new THREE.Color(0xb6d1d9)
-  scene.fog = new THREE.FogExp2(0xa6c4d1, 0.00040)
+  scene.background = new THREE.Color(horizon)
+  scene.fog = new THREE.FogExp2(horizon, 0.00052)
+  THREE.DefaultLoadingManager.onLoad = () => show('loading', false)
+  THREE.DefaultLoadingManager.onError = url => {
+    show('loading', false)
+    paused = true
+    keys.clear()
+    audio.setMuted(true)
+    element('error-detail').textContent = `Could not load the local landscape texture ${url}. Reload to retry.`
+    show('error', true)
+  }
   // The authored coordinates are east-positive, north-positive. Reflect east
   // for Three's right-handed render space, with the vehicle and camera mapped
   // explicitly to keep the driver's left/right controls intuitive.
   const scenery = new THREE.Group()
   scenery.scale.x = -1
   scene.add(scenery)
-  const sunDirection = new THREE.Vector3(-0.68, 0.74, -0.48).normalize()
-  const sky = createSky(scene, sunDirection)
-  const hemisphere = new THREE.HemisphereLight(0xc7e4f4, 0x737657, 2.1)
+  const sky = createSky(scene)
+  const hemisphere = new THREE.HemisphereLight(0xc7e0ff, 0x9b907d, 1.86)
   scene.add(hemisphere)
-  const sun = new THREE.DirectionalLight(0xffedd1, 2.6)
+  const sun = new THREE.DirectionalLight(0xfff0d9, 2.55)
   sun.castShadow = true
-  sun.shadow.camera.left = -75
-  sun.shadow.camera.right = 75
-  sun.shadow.camera.top = 75
-  sun.shadow.camera.bottom = -75
+  sun.shadow.camera.left = -48
+  sun.shadow.camera.right = 48
+  sun.shadow.camera.top = 48
+  sun.shadow.camera.bottom = -48
   sun.shadow.camera.near = 5
   sun.shadow.camera.far = 270
-  sun.shadow.normalBias = 0.16
+  sun.shadow.normalBias = 0.075
   sun.shadow.bias = -0.0002
   scene.add(sun, sun.target)
-  createRoad(scenery, route)
+  const road = createRoad(scenery, route)
+  // Cull by each section's spatial bounds, including across the switchback.
+  // A nearby section can be hundreds of metres away along the alignment.
+  road.updateWorldMatrix(true, true)
+  const sections = road.children.map(object => {
+    const bounds = new THREE.Box3().setFromObject(object).getBoundingSphere(new THREE.Sphere())
+    bounds.center.x *= -1 // back to logical road space
+    return { object, bounds }
+  })
+  const lastRoadUpdate = new THREE.Vector3(Infinity, 0, Infinity)
   let environment = createEnvironment(scenery, route, quality)
   const vehicle = createVehicle()
   scene.add(vehicle.group)
   const audio = new DriveAudio()
   audio.setMuted(muted)
 
-  const shadowCanvas = document.createElement('canvas')
-  shadowCanvas.width = shadowCanvas.height = 64
-  const shadowCtx = shadowCanvas.getContext('2d')!
-  const gradient = shadowCtx.createRadialGradient(32, 32, 4, 32, 32, 32)
-  gradient.addColorStop(0, 'rgba(10,14,11,0.72)')
-  gradient.addColorStop(0.57, 'rgba(10,14,11,0.53)')
-  gradient.addColorStop(0.83, 'rgba(10,14,11,0.25)')
-  gradient.addColorStop(1, 'rgba(15,19,15,0)')
-  shadowCtx.fillStyle = gradient
-  shadowCtx.fillRect(0, 0, 64, 64)
-  const contactShadow = new THREE.Mesh(new THREE.PlaneGeometry(4.3, 6.8),
-    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(shadowCanvas), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 }))
-  contactShadow.rotation.x = -Math.PI / 2
-  contactShadow.renderOrder = 2
+  const contactShadow = createCarShadow()
   scene.add(contactShadow)
 
   const camera = new THREE.PerspectiveCamera(62, 1, 0.075, qualitySettings[quality].far)
@@ -112,10 +118,12 @@ function main() {
   }
   function applyQuality(next: Quality, initial = false) {
     if (next !== quality && !initial) {
+      show('loading', true)
       environment.dispose()
       environment = createEnvironment(scenery, route, next)
     }
     quality = next
+    lastRoadUpdate.x = Infinity
     const preset = qualitySettings[next]
     renderer.shadowMap.enabled = preset.shadows
     renderer.shadowMap.needsUpdate = preset.shadows
@@ -193,16 +201,31 @@ function main() {
   function updateVehicle(dt: number) {
     vehicle.group.position.set(-sim.x, sim.y, sim.z)
     vehicle.group.rotation.y = -sim.yaw
-    vehicle.update(sim.speed, -sim.steer, sim.braking, paused ? 0 : dt, -sim.grade, -sim.roll)
-    contactShadow.position.set(-sim.x, sim.y + 0.055, sim.z)
+    vehicle.update(sim.speed, -sim.steer, sim.braking, paused ? 0 : dt, -sim.grade, -sim.roll,
+      roadShade(sim.distance, sim.offset))
+    contactShadow.position.set(-sim.x, sim.y + 0.046, sim.z)
+    const shade = contactShadow.material.uniforms.offset.value
+    const sin = Math.sin(sim.yaw), cos = Math.cos(sim.yaw)
+    shade.set(-(sunlight.x * cos + sunlight.z * sin), -sunlight.x * sin + sunlight.z * cos)
+    shade.multiplyScalar(1.18 / sunlight.y)
     contactShadow.rotation.set(-Math.PI / 2 - sim.grade, -sim.yaw, 0, 'YXZ')
     // The cabin has an open interior and a single-sided windshield.
     logicalPosition.set(sim.x, sim.y, sim.z)
+    if (logicalPosition.distanceToSquared(lastRoadUpdate) > 225) {
+      lastRoadUpdate.copy(logicalPosition)
+      const reach = quality === 'low' ? 780 : quality === 'medium' ? 1000 : 1400
+      for (const { object, bounds } of sections) {
+        const limit = bounds.radius + (bounds.radius < 8 ? 0.52 : 1) * reach
+        object.visible = logicalPosition.distanceToSquared(bounds.center) < limit * limit
+      }
+    }
     environment.update(elapsed, logicalPosition)
-    if (snapCamera || renderer.shadowMap.needsUpdate || (elapsed - lastShadowAt > 0.085 &&
-      (shadowPosition.distanceToSquared(logicalPosition) > 0.25 || Math.abs(wrapAngle(sim.yaw - lastShadowYaw)) > 0.045))) {
-      sun.target.position.set(-sim.x, sim.y + 1.5, sim.z + 12)
-      sun.position.copy(sun.target.position).addScaledVector(sunDirection, 140)
+    // Only static scenery is baked into this map. The local car shadow
+    // follows the chassis every frame, including between map refreshes.
+    if (snapCamera || renderer.shadowMap.needsUpdate || (renderer.shadowMap.enabled && elapsed - lastShadowAt > 0.15 &&
+      (shadowPosition.distanceToSquared(logicalPosition) > 36 || Math.abs(wrapAngle(sim.yaw - lastShadowYaw)) > 0.18))) {
+      sun.target.position.set(-sim.x - Math.sin(sim.yaw) * 12, sim.y + 1.5, sim.z + Math.cos(sim.yaw) * 12)
+      sun.position.copy(sun.target.position).addScaledVector(sunlight, 140)
       shadowPosition.copy(logicalPosition)
       lastShadowYaw = sim.yaw
       lastShadowAt = elapsed
@@ -373,7 +396,6 @@ function main() {
     requestAnimationFrame(frame)
   }
   syncMenus()
-  show('loading', false)
   requestAnimationFrame(frame)
 
   // Dev-only inspection hooks for reproducible screenshots and tests.

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { Route } from './route';
 import type { Quality } from './quality';
-import { createTerrain, createDistantLand, createDistantCity } from './environment/terrain';
+import { canopyTexture, createTerrain, createDistantLand, createDistantCity, plantingSurface } from './environment/terrain';
 import { createVegetation } from './environment/vegetation';
 import { createBoats, createWater } from './environment/water';
 
@@ -14,17 +14,15 @@ export function createEnvironment(scene: THREE.Object3D, route: Route, quality: 
   const group = new THREE.Group();
   group.name = 'Hải Vân coastal landscape';
   scene.add(group);
-  const terrain = createTerrain(group, route, quality);
-  createDistantLand(group);
+  const canopy = canopyTexture();
+  const terrain = createTerrain(group, route, quality, canopy);
+  createDistantLand(group, canopy);
   createDistantCity(group, route);
-  const vegetation = createVegetation(group, route, quality);
+  const vegetation = createVegetation(group, route, quality, plantingSurface(terrain));
   const water = createWater(group, route, quality);
   const boats = createBoats(group, route, quality);
   let lastX = Infinity;
   let lastZ = Infinity;
-  const foliageDistance = quality === 'low' ? 565 : quality === 'medium' ? 960 : 1350;
-  const detailDistance = quality === 'low' ? 95 : quality === 'medium' ? 95 : 190;
-  const shadowDistance = quality === 'high' ? 145 : 90;
   const terrainDistance = quality === 'low' ? 4600 : quality === 'medium' ? 6900 : 8200;
 
   return {
@@ -36,21 +34,14 @@ export function createEnvironment(scene: THREE.Object3D, route: Route, quality: 
         boat.group.rotation.x = Math.sin(time * 0.76 + boat.phase + 1.2) * 0.012;
       }
       // Logical (route-space) position is stable under a reflected scene parent.
-      if (Math.hypot(position.x - lastX, position.z - lastZ) < 22) return;
+      if (Math.hypot(position.x - lastX, position.z - lastZ) < 10) return;
       lastX = position.x;
       lastZ = position.z;
       for (const tile of terrain) {
         const distance = Math.hypot(position.x - tile.x, position.z - tile.z);
         tile.mesh.visible = distance < terrainDistance;
       }
-      for (const batch of vegetation.batches) {
-        const distance = Math.hypot(position.x - batch.x, position.z - batch.z);
-        batch.mesh.visible = distance < foliageDistance + 145;
-        const close = distance < detailDistance + 65;
-        batch.mesh.geometry = close ? batch.near : batch.far;
-        batch.mesh.material = close ? batch.nearMaterial : batch.farMaterial;
-        batch.mesh.castShadow = quality !== 'low' && distance < shadowDistance + 100;
-      }
+      vegetation.update(position);
     },
     dispose() {
       group.removeFromParent();
@@ -58,12 +49,14 @@ export function createEnvironment(scene: THREE.Object3D, route: Route, quality: 
       const materials = new Set<THREE.Material>(vegetation.materials);
       const textures = new Set<THREE.Texture>();
       textures.add(water.uniforms.uCoast.value);
+      textures.add(water.uniforms.uWaves.value);
       for (const material of vegetation.materials) if (material.map) textures.add(material.map);
       group.traverse(object => {
         if (!(object instanceof THREE.Mesh)) return;
         geometries.add(object.geometry);
         for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
           materials.add(material);
+          for (const texture of material.userData.terrainTextures ?? []) textures.add(texture);
           if (material instanceof THREE.MeshStandardMaterial && material.map) textures.add(material.map);
         }
         if (object instanceof THREE.InstancedMesh) object.dispose();

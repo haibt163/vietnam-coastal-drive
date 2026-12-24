@@ -3,7 +3,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 export interface Vehicle {
   group: THREE.Group;
-  update(speed: number, steer: number, braking: boolean, dt: number, pitch: number, roll: number): void;
+  update(speed: number, steer: number, braking: boolean, dt: number, pitch: number, roll: number, shade: number): void;
 }
 
 const wheelRadius = 0.34;
@@ -213,7 +213,7 @@ function axleCylinder(parent: THREE.Group, material: THREE.Material, radius: num
 }
 
 // Batching the static components by material keeps a detailed vehicle cheap to draw.
-function batch(group: THREE.Group, shadows: boolean): void {
+function batch(group: THREE.Group): void {
   const byMaterial = new Map<THREE.Material, THREE.BufferGeometry[]>();
   const objects = group.children.filter(child => child instanceof THREE.Mesh) as THREE.Mesh[];
   for (const object of objects) {
@@ -235,7 +235,6 @@ function batch(group: THREE.Group, shadows: boolean): void {
     const merged = mergeGeometries(geometries);
     if (merged) {
       const object = mesh(group, merged, material);
-      object.castShadow = shadows;
       object.receiveShadow = true;
     }
     for (const geometry of geometries) geometry.dispose();
@@ -271,7 +270,7 @@ function makeWheel(parent: THREE.Group, x: number, z: number, tire: THREE.Materi
   }
   axleCylinder(rolling, alloy, 0.059, 0.024, side * 0.107);
   axleCylinder(rolling, dark, 0.025, 0.006, side * 0.122);
-  batch(rolling, true);
+  batch(rolling);
   return { steering, rolling };
 }
 
@@ -295,27 +294,10 @@ function plateMaterial(): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({ map: texture, roughness: 0.8 });
 }
 
+// One small static probe, prefiltered once by Three. Only the reflective
+// body parts sample it, so the landscape avoids a second render pass.
 function reflectionTexture(): THREE.Texture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 128;
-  const context = canvas.getContext('2d')!;
-  const light = context.createLinearGradient(0, 0, 0, 128);
-  light.addColorStop(0, '#6895ac');
-  light.addColorStop(0.4, '#aac9d6');
-  light.addColorStop(0.49, '#e4e3cb');
-  light.addColorStop(0.51, '#697e62');
-  light.addColorStop(0.64, '#414e37');
-  light.addColorStop(1, '#343631');
-  context.fillStyle = light;
-  context.fillRect(0, 0, 256, 128);
-  const glow = context.createRadialGradient(80, 36, 0, 80, 36, 26);
-  glow.addColorStop(0, '#fff7dd');
-  glow.addColorStop(0.16, '#f3e6c6');
-  glow.addColorStop(1, '#f3e6c600');
-  context.fillStyle = glow;
-  context.fillRect(0, 0, 256, 128);
-  const texture = new THREE.CanvasTexture(canvas);
+  const texture = new THREE.TextureLoader().load('/sky/rainforest.jpg');
   texture.mapping = THREE.EquirectangularReflectionMapping;
   texture.colorSpace = THREE.SRGBColorSpace;
   return texture;
@@ -381,14 +363,15 @@ export function createVehicle(): Vehicle {
   const body = new THREE.Group();
   group.name = 'Coastal tourer';
   group.add(body);
-  const paint = new THREE.MeshPhysicalMaterial({ color: '#b45d43', metalness: 0.17, roughness: 0.33, clearcoat: 0.65, clearcoatRoughness: 0.25 });
+  const paint = new THREE.MeshPhysicalMaterial({ color: '#a5503b', metalness: 0.30, roughness: 0.25, clearcoat: 0.9, clearcoatRoughness: 0.10 });
+  const pigment = paint.color.clone();
   const trim = standard('#202528', 0.7);
   const roof = standard('#344044', 0.37, 0.17);
   const valance = standard('#303638', 0.72);
   const rubber = standard('#202326', 0.92);
   const alloy = standard('#aeb7b8', 0.34, 0.55);
   const brakeDisc = standard('#586063', 0.65, 0.4);
-  const glass = standard('#354a53', 0.18, 0.25);
+  const glass = standard('#294454', 0.055, 0.56);
   const mirrorGlass = standard('#a7c1c7', 0.21, 0.4);
   const upholstery = standard('#393d3e', 0.96);
   const headliner = standard('#535658', 0.97);
@@ -400,7 +383,7 @@ export function createVehicle(): Vehicle {
   const reflectedEnvironment = reflectionTexture();
   for (const material of [paint, roof, glass, alloy, mirrorGlass]) {
     material.envMap = reflectedEnvironment;
-    material.envMapIntensity = material === glass ? 1.25 : 0.68;
+    material.envMapIntensity = material === glass ? 2.3 : 0.94;
   }
   mesh(body, bodyGeometry(), paint);
 
@@ -477,7 +460,7 @@ export function createVehicle(): Vehicle {
   beam(steeringWheel, alloy, [0, -0.14, 0.003], [0, -0.027, 0.003], 0.035, 0.022);
   const centerCap = mesh(steeringWheel, new THREE.SphereGeometry(0.069, 20, 12), trim, 0, 0, -0.017);
   centerCap.scale.z = 0.36;
-  batch(steeringWheel, false);
+  batch(steeringWheel);
   const binnacle = mesh(body, new THREE.SphereGeometry(1, 20, 12), trim, 0.36, 1.118, 0.635);
   binnacle.scale.set(0.175, 0.073, 0.095);
   const display = instrumentDisplay();
@@ -524,7 +507,7 @@ export function createVehicle(): Vehicle {
   }
   box(body, trim, [0.49, 0.143, 0.02], [0, 0.555, -2.211]);
   box(body, trim, [0.49, 0.143, 0.02], [0, 0.581, 2.211]);
-  batch(body, true);
+  batch(body);
 
   const plate = plateMaterial();
   mesh(body, new THREE.PlaneGeometry(0.46, 0.115), plate, 0, 0.581, 2.224);
@@ -534,7 +517,9 @@ export function createVehicle(): Vehicle {
   let rotation = 0;
   return {
     group,
-    update(speed, steer, braking, dt, pitch, roll) {
+    update(speed, steer, braking, dt, pitch, roll, shade) {
+      paint.color.copy(pigment).multiplyScalar(1 - 0.42 * shade);
+      glass.envMapIntensity = 2.3 - 0.62 * shade;
       rotation = (rotation + speed / wheelRadius * dt) % (2 * Math.PI);
       for (const wheel of wheels) {
         wheel.rolling.rotation.x = rotation;

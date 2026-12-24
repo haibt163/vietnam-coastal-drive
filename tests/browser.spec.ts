@@ -40,6 +40,7 @@ async function snapshot(page: Page) {
 }
 
 async function settle(page: Page) {
+  await page.locator('#loading').waitFor({ state: 'hidden', timeout: 60000 })
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
 }
 
@@ -124,36 +125,37 @@ test('browser controls, simulation, quality and audio', async ({ page }) => {
 
 test('capture visual QA evidence and render statistics', async ({ page }) => {
   const errors = await openDrive(page)
-  await mkdir('screenshots', { recursive: true })
-  await page.screenshot({ path: 'screenshots/00-opening.png' })
+  const output = 'test-results/drive'
+  await mkdir(output, { recursive: true })
+  await page.screenshot({ path: `${output}/00-opening.png` })
   await page.locator('#start').click()
   await page.evaluate(() => window.__driveDebug.setQuality('medium'))
   for (const distance of [0, 500, 1000, 1500, 2000, 2500, 3000]) {
     await page.evaluate(distance => window.__driveDebug.inspect(distance), distance)
     await settle(page)
-    await page.screenshot({ path: `screenshots/route-${String(distance).padStart(4, '0')}m.png` })
+    await page.screenshot({ path: `${output}/route-${String(distance).padStart(4, '0')}m.png` })
   }
   await page.evaluate(() => window.__driveDebug.inspect(2850))
   await settle(page)
-  await page.screenshot({ path: 'screenshots/lookout-approach.png' })
+  await page.screenshot({ path: `${output}/lookout-approach.png` })
   await page.evaluate(() => window.__driveDebug.inspect(280, 0, -1))
   await settle(page)
-  await page.screenshot({ path: 'screenshots/southbound-bay.png' })
+  await page.screenshot({ path: `${output}/southbound-bay.png` })
   await page.evaluate(() => window.__driveDebug.inspect(1500, 1))
   await settle(page)
-  await page.screenshot({ path: 'screenshots/hood.png' })
+  await page.screenshot({ path: `${output}/hood.png` })
   await page.evaluate(() => window.__driveDebug.inspect(1500, 2))
   await settle(page)
-  await page.screenshot({ path: 'screenshots/driver.png' })
+  await page.screenshot({ path: `${output}/driver.png` })
   // Confirm cameras stay attached to the car while moving, too.
   await page.evaluate(() => window.__driveDebug.inspect(1000, 1))
   await page.keyboard.down('KeyW')
   await expect.poll(async () => (await snapshot(page)).speed, { timeout: 25_000 }).toBeGreaterThan(6)
   await expect.poll(async () => (await snapshot(page)).cameraMountError).toBeLessThan(0.01)
-  await page.screenshot({ path: 'screenshots/hood-moving.png' })
+  await page.screenshot({ path: `${output}/hood-moving.png` })
   await page.keyboard.press('KeyC')
   await expect.poll(async () => (await snapshot(page)).cameraMountError).toBeLessThan(0.01)
-  await page.screenshot({ path: 'screenshots/driver-moving.png' })
+  await page.screenshot({ path: `${output}/driver-moving.png` })
   await page.keyboard.up('KeyW')
   const measurements: Record<string, Snapshot[]> = {}
   for (const quality of ['low', 'medium', 'high'] as const) {
@@ -161,13 +163,14 @@ test('capture visual QA evidence and render statistics', async ({ page }) => {
       window.__driveDebug.setQuality(quality)
       window.__driveDebug.inspect(1500)
     }, quality)
+    await settle(page)
     await page.waitForTimeout(2000)
     measurements[quality] = []
     for (let i = 0; i < 3; i++) {
       await page.waitForTimeout(1200)
       measurements[quality].push(await snapshot(page))
     }
-    await page.screenshot({ path: `screenshots/quality-${quality}.png` })
+    await page.screenshot({ path: `${output}/quality-${quality}.png` })
   }
   await page.evaluate(() => {
     window.__driveDebug.setQuality('low')
@@ -183,8 +186,8 @@ test('capture visual QA evidence and render statistics', async ({ page }) => {
   await page.keyboard.up('KeyW')
   expect(measurements.lowMoving[2].distance).toBeGreaterThan(1005)
   expect(measurements.lowMoving.every(sample => sample.cameraClearance > 0.5)).toBe(true)
-  await page.screenshot({ path: 'screenshots/low-moving.png' })
-  await writeFile('screenshots/render-statistics.json', JSON.stringify(measurements, null, 2))
+  await page.screenshot({ path: `${output}/low-moving.png` })
+  await writeFile(`${output}/render-statistics.json`, JSON.stringify(measurements, null, 2))
   console.log('Render statistics:', JSON.stringify(measurements))
   expect(errors).toEqual([])
 })

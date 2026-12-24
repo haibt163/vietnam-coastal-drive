@@ -1,86 +1,97 @@
 import * as THREE from 'three'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { Route } from './route'
+import { createRoadMaterials, roadShade } from './road-materials'
 
 type Edge = number | ((s: number) => number)
 const value = (edge: Edge, s: number) => typeof edge === 'number' ? edge : edge(s)
 
-function grainTexture(base = 89, amplitude = 27) {
-  const canvas = document.createElement('canvas')
-  canvas.width = canvas.height = 256
-  const ctx = canvas.getContext('2d')!
-  let seed = 73913
-  const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296)
-  const image = ctx.createImageData(256, 256)
-  for (let y = 0; y < 256; y++) {
-    for (let x = 0; x < 256; x++) {
-      const i = (y * 256 + x) * 4
-      const noise = (random() - 0.5) * amplitude
-      const tone = base + noise
-      image.data[i] = tone + 4
-      image.data[i + 1] = tone + 3
-      image.data[i + 2] = tone
-      image.data[i + 3] = 255
-    }
-  }
-  ctx.putImageData(image, 0, 0)
-  const map = new THREE.CanvasTexture(canvas)
-  map.colorSpace = THREE.SRGBColorSpace
-  map.wrapS = map.wrapT = THREE.RepeatWrapping
-  map.anisotropy = 4
-  return map
-}
-
-function masonryTexture() {
-  const canvas = document.createElement('canvas')
-  canvas.width = canvas.height = 256
-  const ctx = canvas.getContext('2d')!
-  ctx.fillStyle = '#706e61'
-  ctx.fillRect(0, 0, 256, 256)
-  let seed = 187
-  const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296)
-  for (let row = 0; row < 5; row++) {
-    let x = -24 - (row % 2) * 24
-    while (x < 256) {
-      const w = 39 + random() * 46
-      const tone = Math.round(126 + random() * 39)
-      ctx.fillStyle = `rgb(${tone + 6},${tone + 2},${tone - 6})`
-      ctx.fillRect(x + 2, row * 52 + 2, w - 4, 48)
-      x += w
-    }
-  }
-  const image = ctx.getImageData(0, 0, 256, 256)
-  for (let i = 0; i < image.data.length; i += 4) {
-    const noise = (random() - 0.5) * 24
-    image.data[i] += noise
-    image.data[i + 1] += noise
-    image.data[i + 2] += noise
-  }
-  ctx.putImageData(image, 0, 0)
-  const map = new THREE.CanvasTexture(canvas)
-  map.wrapS = map.wrapT = THREE.RepeatWrapping
-  map.colorSpace = THREE.SRGBColorSpace
-  map.anisotropy = 2
-  return map
-}
-
 function strip(route: Route, start: number, end: number, left: Edge, right: Edge,
-  yLeft: number, yRight: number, material: THREE.Material, step = 2) {
-  const vertices: number[] = [], uv: number[] = [], indices: number[] = []
+  yLeft: number, yRight: number, material: THREE.Material, step = 2, across = 1,
+  tint = (_s: number, _offset: number, _fraction: number) => 1) {
+  const vertices: number[] = [], uv: number[] = [], indices: number[] = [], shade: number[] = [], colors: number[] = []
   const n = Math.max(1, Math.ceil((end - start) / step))
+  const stride = across + 1
   for (let i = 0; i <= n; i++) {
     const s = start + (end - start) * i / n
-    const a = route.at(s, value(left, s))
-    const b = route.at(s, value(right, s))
-    vertices.push(a.x, a.y + yLeft, a.z, b.x, b.y + yRight, b.z)
-    uv.push(value(left, s) / 3.5, s / 3.5, value(right, s) / 3.5, s / 3.5)
-    if (i < n) {
-      const j = i * 2
-      indices.push(j, j + 2, j + 1, j + 1, j + 2, j + 3)
+    for (let j = 0; j <= across; j++) {
+      const fraction = j / across
+      const offset = THREE.MathUtils.lerp(value(left, s), value(right, s), fraction)
+      const p = route.at(Math.max(0, s), offset)
+      if (s < 0) {
+        const heading = route.sample(0).heading
+        p.x += s * Math.sin(heading)
+        p.z += s * Math.cos(heading)
+        p.y = Math.max(p.y + s * 0.018, route.terrainHeight(p.x, p.z) + 0.02)
+      }
+      vertices.push(p.x, p.y + THREE.MathUtils.lerp(yLeft, yRight, fraction), p.z)
+      uv.push(offset / 3.5, s / 3.5)
+      shade.push(roadShade(s, offset))
+      const tone = tint(s, offset, fraction)
+      colors.push(tone, tone, tone)
+      if (i < n && j < across) {
+        const a = i * stride + j
+        indices.push(a, a + stride, a + 1, a + 1, a + stride, a + stride + 1)
+      }
     }
   }
   const geometry = new THREE.BufferGeometry()
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3))
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+  geometry.setAttribute('roadShade', new THREE.Float32BufferAttribute(shade, 1))
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+  geometry.setIndex(indices)
+  geometry.computeVertexNormals()
+  const mesh = new THREE.Mesh(geometry, material)
+  mesh.receiveShadow = true
+  return mesh
+}
+
+// Keep frustum culling by section and collapse faces with a shared material
+// into a single draw call.
+function batch(group: THREE.Group, pieces: THREE.Mesh[]) {
+  if (!pieces.length) return
+  if (pieces.length === 1) {
+    group.add(pieces[0])
+    return
+  }
+  const geometry = mergeGeometries(pieces.map(mesh => mesh.geometry))
+  if (!geometry) throw new Error('Road strip geometries have incompatible attributes')
+  const mesh = new THREE.Mesh(geometry, pieces[0].material)
+  mesh.receiveShadow = true
+  group.add(mesh)
+  for (const piece of pieces) piece.geometry.dispose()
+}
+
+function guardrailMesh(route: Route, start: number, end: number, barrier: (s: number) => number, material: THREE.Material) {
+  // Shared normals around the rounded folds give the galvanised beam
+  // highlights and shadow without the harsh bands of flat faces.
+  const profile = [
+    [0.004, 0.46, 0.79], [-0.054, 0.485, 0.90], [-0.090, 0.52, 1.02],
+    [-0.078, 0.55, 0.93], [-0.013, 0.588, 0.84], [0.007, 0.62, 0.77],
+    [-0.013, 0.652, 0.86], [-0.087, 0.687, 1.02], [-0.078, 0.724, 1.0],
+    [-0.025, 0.774, 0.88], [0.008, 0.82, 0.81],
+  ]
+  const n = Math.ceil((end - start) / 2), stride = profile.length
+  const positions: number[] = [], uv: number[] = [], colors: number[] = [], indices: number[] = []
+  for (let i = 0; i <= n; i++) {
+    const s = start + (end - start) * i / n
+    for (let j = 0; j < stride; j++) {
+      const [offset, height, tone] = profile[j]
+      const p = route.at(s, barrier(s) + offset)
+      positions.push(p.x, p.y + height, p.z)
+      uv.push(s / 3.5, height / 3.5)
+      colors.push(tone, tone, tone)
+      if (i < n && j < stride - 1) {
+        const a = i * stride + j
+        indices.push(a, a + stride, a + 1, a + 1, a + stride, a + stride + 1)
+      }
+    }
+  }
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
   geometry.setIndex(indices)
   geometry.computeVertexNormals()
   const mesh = new THREE.Mesh(geometry, material)
@@ -143,81 +154,107 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
   const group = new THREE.Group()
   group.name = 'Mountain road and roadside infrastructure'
   scene.add(group)
-  const texture = grainTexture()
-  const asphalt = new THREE.MeshStandardMaterial({ map: texture, roughness: 0.94, color: 0xe3e1dc })
-  const shoulder = new THREE.MeshStandardMaterial({ map: grainTexture(175, 55), color: 0xb2a186, roughness: 1, side: THREE.DoubleSide })
-  const concrete = new THREE.MeshStandardMaterial({ map: grainTexture(211, 24), color: 0xb9b5a9, roughness: 0.95, side: THREE.DoubleSide })
-  const drainDark = new THREE.MeshStandardMaterial({ color: 0x79796e, roughness: 1 })
-  const masonry = new THREE.MeshStandardMaterial({ map: masonryTexture(), roughness: 1, side: THREE.DoubleSide })
-  const metal = new THREE.MeshStandardMaterial({ color: 0x9ca9a9, roughness: 0.56, metalness: 0.5, side: THREE.DoubleSide })
-  const white = new THREE.MeshStandardMaterial({ color: 0xe6e6da, roughness: 0.91 })
-  const yellow = new THREE.MeshStandardMaterial({ color: 0xe4b83f, roughness: 0.92 })
-  const red = new THREE.MeshStandardMaterial({ color: 0x9e3a2a, roughness: 0.93 })
+  const { asphalt, repair, shoulder, concrete, concreteSurface, drainDark,
+    masonry, metal, rail, white, whitePaint, yellowPaint, red } = createRoadMaterials()
   const edge = (s: number) => route.rightEdge(s)
   const barrier = (s: number) => edge(s) + 0.9
+  const pavementTone = (s: number, offset: number) => {
+    // Broad age variation and faint wheel paths have much longer scales
+    // than the photographic aggregate.
+    const wheelPath = Math.min(Math.abs(Math.abs(offset) - 1.1), Math.abs(Math.abs(offset) - 2.64))
+    return 1.0 + 0.045 * Math.sin(s / 17) + 0.06 * Math.sin(s / 47 + offset * 0.47)
+      - 0.075 * Math.exp(-wheelPath * wheelPath / 0.10)
+  }
+  const stripeWander = (s: number) => 0.006 * Math.sin(s * 2.5) + 0.009 * Math.sin(s * 0.79)
 
   // Sections keep the long road and barriers independently frustum-cullable.
   for (let start = 0; start < route.length; start += 125) {
     const end = Math.min(start + 125, route.length)
-    group.add(strip(route, start, end, -4, 0, 0, 0, asphalt))
-    group.add(strip(route, start, end, 0, edge, 0, 0, asphalt))
-    group.add(strip(route, start, end, -5.25, -4, -0.09, -0.008, shoulder))
-    group.add(strip(route, start, end, edge, s => edge(s) + 1.1, -0.008, -0.13, shoulder))
-    group.add(strip(route, start, end, s => edge(s) + 1.1, s => edge(s) + 1.1, -0.13, -0.43, shoulder))
-    group.add(strip(route, start, end, -5.25, -5.55, -0.025, -0.08, concrete))
-    group.add(strip(route, start, end, -5.55, -5.70, -0.075, -0.075, drainDark))
-    group.add(strip(route, start, end, -5.70, -6.05, -0.08, 0.08, concrete))
-    group.add(strip(route, start, end, -6.05, -6.05, 0.08, -0.43, concrete))
-    group.add(strip(route, start, end, -3.83, -3.70, 0.015, 0.015, white))
-    group.add(strip(route, start, end, 3.70, 3.83, 0.015, 0.015, white))
-    // Galvanized roadside beam: three folded faces and a raised cap.
-    group.add(strip(route, start, end, s => barrier(s) - 0.09, barrier, 0.49, 0.60, metal))
-    group.add(strip(route, start, end, barrier, s => barrier(s) - 0.085, 0.60, 0.72, metal))
-    group.add(strip(route, start, end, s => barrier(s) - 0.085, barrier, 0.72, 0.83, metal))
-  }
+    batch(group, [
+      strip(route, start, end, -4, 0, 0, 0, asphalt, 2, 8, pavementTone),
+      strip(route, start, end, 0, edge, 0, 0, asphalt, 2, 10, pavementTone),
+    ])
+    const vergeTone = (_s: number, _offset: number, fraction: number) => 0.79 + fraction * 0.21
+    batch(group, [
+      strip(route, start, end, -5.25, -4, -0.09, -0.008, shoulder, 2, 3, vergeTone),
+      strip(route, start, end, edge, s => edge(s) + 1.1, -0.008, -0.13, shoulder, 2, 6,
+        (_s, _o, f) => 1 - 0.35 * Math.exp(-Math.pow((f - 0.84) / 0.19, 2))),
+      strip(route, start, end, s => edge(s) + 1.1, s => edge(s) + 1.1, -0.13, -0.43, shoulder, 2, 1, () => 0.68),
+    ])
 
-  // Combine short centreline pieces into one mesh per 250 m.
-  for (let start = 0; start < route.length; start += 250) {
-    const positions: number[] = [], indices: number[] = []
-    for (let s = start; s < Math.min(start + 250, route.length); s += 6) {
-      const end = Math.min(s + (Math.abs(route.sample(s).curvature) > 0.012 ? 6 : 2), route.length, start + 250)
-      const n = Math.ceil((end - s) / 1.5)
-      const base = positions.length / 3
-      for (let j = 0; j <= n; j++) {
-        const p = s + (end - s) * j / n
-        for (const offset of [-0.075, 0.075]) {
-          const v = route.at(p, offset)
-          positions.push(v.x, v.y + 0.018, v.z)
-        }
-        if (j < n) {
-          const i = base + j * 2
-          indices.push(i, i + 2, i + 1, i + 1, i + 2, i + 3)
-        }
-      }
+    // Worn concrete V drain with a dark, silty gutter at its lowest point.
+    batch(group, [
+      strip(route, start, end, -5.25, -5.25, -0.092, -0.025, concreteSurface, 2, 1, (_s, _o, f) => 0.65 + f * 0.25),
+      strip(route, start, end, -5.25, -5.55, -0.025, -0.110, concreteSurface, 2, 2, (_s, _o, f) => 1 - f * 0.46),
+      strip(route, start, end, -5.70, -6.05, -0.110, 0.08, concreteSurface, 2, 2, (_s, _o, f) => 0.54 + f * 0.46),
+      strip(route, start, end, -6.05, -6.05, 0.08, -0.43, concreteSurface),
+    ])
+    group.add(strip(route, start, end, -5.55, -5.70, -0.109, -0.109, drainDark))
+
+    batch(group, [
+      strip(route, start, end, s => -3.83 + stripeWander(s), s => -3.70 - stripeWander(s), 0.018, 0.018, whitePaint, 1.5),
+      strip(route, start, end, s => 3.70 - stripeWander(s), s => 3.83 + stripeWander(s), 0.018, 0.018, whitePaint, 1.5),
+    ])
+    // Short patches of newer bitumen and swept-over repair boundaries.
+    const patches = []
+    for (let j = 0; j < 2; j++) {
+      const a = start + 18 + j * 59 + 9 * Math.sin(start * 0.37 + j)
+      const b = Math.min(a + 3.2 + 2.8 * (1 + Math.sin(a * 0.7)), end - 1)
+      const centre = (Math.sin(start * 0.23 + j * 2) < 0 ? -1 : 1) * (1.6 + 0.5 * Math.sin(a))
+      const halfWidth = 0.5 + 0.4 * Math.abs(Math.cos(a * 0.13))
+      const width = (s: number) => halfWidth * Math.min(1, 0.26 + Math.sin((s - a) / (b - a) * Math.PI) * 2.4)
+      patches.push(strip(route, a, b, s => centre - width(s) + 0.09 * Math.sin(s * 2.1),
+        s => centre + width(s) + 0.05 * Math.cos(s * 3.7),
+        0.012, 0.012, repair, 0.9, 3, pavementTone))
     }
-    const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
-    geometry.setIndex(indices)
-    geometry.computeVertexNormals()
-    const mesh = new THREE.Mesh(geometry, yellow)
-    mesh.receiveShadow = true
-    group.add(mesh)
+    batch(group, patches)
+
+    group.add(guardrailMesh(route, start, end, barrier, rail))
+
+    // Use the global dash cadence through section boundaries. A sharp
+    // bend receives a continuous centerline through its restricted view.
+    const centreline = []
+    for (let s = Math.floor(start / 6) * 6; s < end; s += 6) {
+      const a = Math.max(start, s)
+      const b = Math.min(s + (Math.abs(route.sample(s).curvature) > 0.012 ? 6 : 2), end)
+      if (b <= a) continue
+      centreline.push(strip(route, a, b, s => -0.075 + stripeWander(s) * 0.5,
+        s => 0.075 - stripeWander(s) * 0.5, 0.018, 0.018, yellowPaint, 1.5))
+    }
+    batch(group, centreline)
   }
 
-  // Short uphill masonry retaining walls break up the cut faces.
+  // A small, non-drivable gravel apron grounds the road's start and its
+  // collision boundary without extending the measured 3 km alignment.
+  group.add(strip(route, -8, 0, s => -5.25 - s * 0.12, s => 5.1 + s * 0.12,
+    -0.008, -0.008, shoulder, 1, 12))
+
+  const weepHoles: { s: number; offset: number; height: number }[] = []
+  // Short uphill masonry retaining walls break up the cut faces. Dark
+  // courses at the base suggest run-off and accumulated organic staining.
   for (const [start, end, height] of [[435, 525, 1.1], [1280, 1360, 1.4], [2300, 2430, 1.2]]) {
-    const wall = strip(route, start, end, -6.3, -6.3, -0.08, height, masonry)
+    const wall = strip(route, start, end, -6.3, -6.3, -0.38, height, masonry, 2, 4,
+      (s, _offset, fraction) => 0.47 + 0.5 * Math.pow(fraction, 0.65) + 0.08 * Math.sin(s * 1.87))
     const uv = wall.geometry.getAttribute('uv')
-    for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getY(i), i % 2 ? height / 1.8 : 0)
+    for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getY(i), i % 5 / 4 * (height + 0.38) / 3.5)
     uv.needsUpdate = true
     wall.castShadow = true
     group.add(wall)
     group.add(strip(route, start, end, -6.48, -6.18, height, height, concrete))
+    for (let s = start + 1.7; s < end - 1; s += 3.6) {
+      weepHoles.push({ s, offset: -6.275, height: 0.22 + 0.035 * Math.sin(s) })
+    }
   }
 
-  const postGeometry = new THREE.BoxGeometry(0.13, 0.93, 0.13)
+  const postGeometry = new THREE.BoxGeometry(0.135, 1.07, 0.13)
+  const postBracket = new THREE.BoxGeometry(0.23, 0.19, 0.18).translate(-0.075, 0.33, 0)
+  const bolt = new THREE.CylinderGeometry(0.027, 0.027, 0.034, 6)
+    .rotateZ(Math.PI / 2).translate(-0.17, 0.32, 0)
+  const guardrailPost = mergeGeometries([postGeometry, postBracket, bolt])!
+  postBracket.dispose()
+  bolt.dispose()
   const markerGeometry = new THREE.BoxGeometry(0.19, 0.78, 0.19)
-  const capGeometry = new THREE.BoxGeometry(0.195, 0.13, 0.195)
+  const capGeometry = new THREE.BoxGeometry(0.195, 0.12, 0.195)
   const blockGeometry = new THREE.BoxGeometry(0.48, 0.65, 2.1)
   const dummy = new THREE.Object3D()
   function instances(geometry: THREE.BufferGeometry, material: THREE.Material, items: { s: number; offset: number; height: number }[]) {
@@ -235,10 +272,16 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
     mesh.computeBoundingSphere()
     group.add(mesh)
   }
+  const weepGeometry = new THREE.CircleGeometry(0.057, 9).rotateY(Math.PI / 2)
+  const dampOpening = new THREE.MeshStandardMaterial({ color: 0x2f332b, roughness: 1, side: THREE.DoubleSide })
+  instances(weepGeometry, dampOpening, weepHoles)
   for (let start = 0; start < route.length; start += 250) {
     const posts = [], markers = [], caps = [], blocks = []
     for (let s = start + 2; s < Math.min(start + 250, route.length); s += 4) {
-      posts.push({ s, offset: barrier(s) + 0.06, height: 0.34 })
+      posts.push({ s, offset: barrier(s) + 0.06, height: 0.28 })
+    }
+    if (start + 250 >= route.length) {
+      posts.push({ s: route.length, offset: barrier(route.length) + 0.06, height: 0.28 })
     }
     for (let s = start + 8; s < Math.min(start + 250, route.length); s += 23) {
       for (const offset of [-5.2, edge(s) + 1.13]) {
@@ -252,7 +295,7 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
         blocks.push({ s, offset: -5.28, height: 0.22 })
       }
     }
-    instances(postGeometry, metal, posts)
+    instances(guardrailPost, metal, posts)
     instances(markerGeometry, white, markers)
     instances(capGeometry, red, caps)
     if (blocks.length) instances(blockGeometry, concrete, blocks)
@@ -320,16 +363,17 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
 
   // Low safety railing along the end of the lookout preserves the panorama.
   const endPoint = route.sample(route.length)
-  const end = new THREE.Mesh(new THREE.BoxGeometry(15, 0.28, 0.32), concrete)
-  end.position.copy(route.at(route.length, 2.7))
+  const endWidth = barrier(route.length) + 4.8
+  const end = new THREE.Mesh(new THREE.BoxGeometry(endWidth, 0.28, 0.32), concrete)
+  end.position.copy(route.at(route.length, barrier(route.length) - endWidth / 2))
   end.position.y += 0.09
   end.rotation.y = endPoint.heading
   group.add(end)
-  const rail = new THREE.Mesh(new THREE.BoxGeometry(15, 0.22, 0.13), metal)
-  rail.position.copy(end.position)
-  rail.position.y += 0.58
-  rail.rotation.y = endPoint.heading
-  group.add(rail)
+  const endRail = new THREE.Mesh(new THREE.BoxGeometry(endWidth, 0.22, 0.13), metal)
+  endRail.position.copy(end.position)
+  endRail.position.y += 0.58
+  endRail.rotation.y = endPoint.heading
+  group.add(endRail)
   for (let offset = -4; offset <= 10; offset += 2) {
     const support = new THREE.Mesh(postGeometry, metal)
     support.position.copy(route.at(route.length, offset))
@@ -337,8 +381,10 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
     support.rotation.y = endPoint.heading
     group.add(support)
   }
+  const parkingLines = []
   for (let s = 2910; s < 2980; s += 6.5) {
-    group.add(strip(route, s, s + 0.13, 4.6, 8.7, 0.018, 0.018, white, 1))
+    parkingLines.push(strip(route, s, s + 0.13, 4.6, 8.7, 0.018, 0.018, whitePaint, 1))
   }
+  batch(group, parkingLines)
   return group
 }

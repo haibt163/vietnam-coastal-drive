@@ -1,55 +1,68 @@
 import * as THREE from 'three';
 import type { Route } from '../route';
 import type { Quality } from '../quality';
-import { noise, seededRandom } from './terrain';
+import { noise, seededRandom, terrainRockExposure, type plantingSurface } from './terrain';
+import { coastalMist, sunlight } from '../sky';
 import { atlasTile, foliageAtlas, mapAtlasUV } from './foliage-texture';
 
-export interface VegetationBatch {
-  mesh: THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
-  x: number;
-  z: number;
-  near: THREE.BufferGeometry;
-  far: THREE.BufferGeometry;
-  nearMaterial: THREE.MeshStandardMaterial;
-  farMaterial: THREE.MeshStandardMaterial;
-}
-
 class MeshBuilder {
-  private positions: number[] = [];
-  private normals: number[] = [];
-  private colors: number[] = [];
-  private uvs: number[] = [];
-  private readonly color = new THREE.Color();
+  private readonly positions: number[] = [];
+  private readonly normals: number[] = [];
+  private readonly colors: number[] = [];
+  private readonly uvs: number[] = [];
 
-  add(geometry: THREE.BufferGeometry, color: string, position: THREE.Vector3, scale: THREE.Vector3, rotation = new THREE.Quaternion(), variation = 0.1, tile: number = atlasTile.plain) {
+  add(geometry: THREE.BufferGeometry, position: THREE.Vector3, scale: THREE.Vector3, rotation: THREE.Quaternion, tile: number, shade: number, foliage = false) {
     const shape = geometry.index ? geometry.toNonIndexed() : geometry;
     const matrix = new THREE.Matrix4().compose(position, rotation, scale);
     shape.applyMatrix4(matrix);
     const points = shape.getAttribute('position');
     const normals = shape.getAttribute('normal');
     const uvs = shape.getAttribute('uv');
-    const base = new THREE.Color(color);
     for (let i = 0; i < points.count; i++) {
       const x = points.getX(i);
       const y = points.getY(i);
       const z = points.getZ(i);
       this.positions.push(x, y, z);
-      this.normals.push(normals.getX(i), normals.getY(i), normals.getZ(i));
+      // Leaf clouds should light like rounded branches of vegetation, even
+      // when represented by crossed cards. Lift the card normal toward the sky.
+      const normal = new THREE.Vector3(normals.getX(i), normals.getY(i), normals.getZ(i));
+      if (foliage) {
+        if (normal.y < 0) normal.negate();
+        normal.multiplyScalar(.42).add(new THREE.Vector3(0, .82, 0)).normalize();
+      }
+      this.normals.push(normal.x, normal.y, normal.z);
       const uv = mapAtlasUV(uvs?.getX(i) ?? 0.5, uvs?.getY(i) ?? 0.5, tile);
       this.uvs.push(uv[0], uv[1]);
-      const shade = 1 - variation / 2 + noise(x * 1.3 + 9, z * 1.3 + y * 0.9) * variation;
-      this.color.copy(base).multiplyScalar(shade * (0.88 + 0.12 * Math.max(0, normals.getY(i))));
-      this.colors.push(this.color.r, this.color.g, this.color.b);
+      const variation = 0.90 + noise(x * 2 + 7, z * 2 + y * 1.4) * 0.17;
+      const gradient = foliage ? .45 + .92 * (uvs?.getY(i) ?? .5) : 1;
+      const light = shade * variation * gradient;
+      this.colors.push(light, light, light);
     }
     shape.dispose();
     if (shape !== geometry) geometry.dispose();
   }
 
-  branch(from: THREE.Vector3, to: THREE.Vector3, startRadius: number, endRadius: number, color: string, sides = 6) {
+  branch(from: THREE.Vector3, to: THREE.Vector3, startRadius: number, endRadius: number, shade = 0.85, sides = 5) {
     const direction = to.clone().sub(from);
     const center = from.clone().add(to).multiplyScalar(0.5);
     const rotation = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.clone().normalize());
-    this.add(new THREE.CylinderGeometry(endRadius, startRadius, direction.length(), sides, 1), color, center, new THREE.Vector3(1, 1, 1), rotation, 0.18, atlasTile.bark);
+    this.add(new THREE.CylinderGeometry(endRadius, startRadius, direction.length(), sides, 1, true), center, new THREE.Vector3(1, 1, 1), rotation, atlasTile.bark, shade);
+  }
+
+  card(center: THREE.Vector3, width: number, height: number, yaw: number, pitch: number, roll: number, tile: number, shade: number) {
+    const rotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(pitch, yaw, roll, 'YXZ'));
+    // Bow the larger branch cards slightly out of their planes. The textured
+    // overlapping leaf sprays look less like flat shelves from below.
+    const broad = width > 3 && tile >= atlasTile.broad && tile <= atlasTile.compound;
+    const geometry = new THREE.PlaneGeometry(width, height, broad ? 2 : 1, 1);
+    if (broad) {
+      const p = geometry.getAttribute('position');
+      for (let i = 0; i < p.count; i++) {
+        p.setZ(i, Math.cos(p.getX(i) * Math.PI / width) * width * .15);
+      }
+      geometry.computeVertexNormals();
+    }
+    this.add(geometry, center, new THREE.Vector3(1, 1, 1), rotation, tile, shade, true);
   }
 
   build() {
@@ -63,369 +76,494 @@ class MeshBuilder {
   }
 }
 
-function crownLobe(builder: MeshBuilder, center: THREE.Vector3, scale: THREE.Vector3, color: string, detail: number, seed: number) {
-  const geometry = new THREE.IcosahedronGeometry(1, 0);
-  const positions = geometry.getAttribute('position');
-  for (let i = 0; i < positions.count; i++) {
-    const x = positions.getX(i);
-    const y = positions.getY(i);
-    const z = positions.getZ(i);
-    const shape = 0.74 + noise(x * 3.8 + seed, z * 3.8 + y * 8) * 0.44;
-    positions.setXYZ(i, x * shape, y * shape, z * shape);
-  }
-  builder.add(geometry, color, center, scale.clone().multiplyScalar(detail ? 0.67 : 0.95), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), seed), 0.25, atlasTile.canopy);
-  if (!detail) return;
-  const random = seededRandom(seed * 319 + 117);
-  for (let i = 0; i < 4; i++) {
-    const angle = i * Math.PI / 2.0 + seed * 0.38 + random() * 0.32;
-    const tilt = i === 3 ? 1.18 : (random() - 0.5) * 0.82;
-    const rotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(tilt, angle, random() * 0.5 - 0.25));
-    const position = center.clone().add(new THREE.Vector3(
-      Math.cos(angle) * scale.x * 0.19,
-      (random() - 0.5) * scale.y * 0.32,
-      Math.sin(angle) * scale.z * 0.19
-    ));
-    builder.add(new THREE.PlaneGeometry(2, 2), color, position, new THREE.Vector3(scale.x * 1.06, scale.y * 1.22, 1), rotation, 0.17, atlasTile.leaves);
-  }
-}
-
-function broadleaf(variant: number, detail: number) {
-  const builder = new MeshBuilder();
-  const random = seededRandom(184 + variant * 17);
-  const height = variant === 1 ? 10.6 : 8.6;
-  const spread = variant === 1 ? 2.8 : 3.6;
-  const shrub = variant === 2;
-  const h = shrub ? 2.3 : height;
-  const width = shrub ? 1.45 : spread;
-  const trunkRadius = shrub ? 0.09 : 0.18 + random() * 0.13;
-  const lean = new THREE.Vector3((random() - 0.5) * 0.9, h * 0.65, (random() - 0.5) * 0.9);
-  const bark = variant === 1 ? '#958a72' : '#776a53';
-  builder.branch(new THREE.Vector3(0, -0.28, 0), lean, trunkRadius, trunkRadius * 0.52, bark, detail ? 7 : 5);
-  const palette = variant === 1 ? ['#436e41', '#597f4b', '#66894d', '#527b4c'] : ['#4d783e', '#60884b', '#416d3b', '#70944e'];
-  const branches = shrub ? (detail ? 5 : 3) : (detail ? 8 : 6);
-  for (let i = 0; i < branches; i++) {
-    const angle = 2.399963 * i + random() * 0.45;
-    const reach = width * (0.48 + random() * 0.47);
-    const top = new THREE.Vector3(Math.cos(angle) * reach, h * (0.48 + random() * 0.35), Math.sin(angle) * reach);
-    const joint = new THREE.Vector3(lean.x * 0.6, h * (0.27 + random() * 0.22), lean.z * 0.6);
-    builder.branch(joint, top, trunkRadius * 0.45, trunkRadius * 0.12, bark, detail ? 5 : 4);
-    crownLobe(builder, top, new THREE.Vector3(width * (0.60 + random() * 0.28), width * (0.48 + random() * 0.21), width * (0.60 + random() * 0.28)), palette[i % palette.length], detail, i + variant);
-  }
-  crownLobe(builder, new THREE.Vector3(lean.x, h * 0.91, lean.z), new THREE.Vector3(width * 0.76, width * 0.72, width * 0.85), palette[1], detail, variant + 8);
-  if (detail) {
-    for (let i = 0; i < 3; i++) {
-      const a = i * 2.1 + variant;
-      crownLobe(builder, new THREE.Vector3(Math.cos(a) * width * 0.54, h * (0.85 + i * 0.025), Math.sin(a) * width * 0.62), new THREE.Vector3(width * 0.50, width * 0.47, width * 0.53), palette[(i + 2) % palette.length], detail, i + 14);
-    }
-  }
-  return builder.build();
-}
-
-function leaf(angle: number, length: number, width: number, base: THREE.Vector3, palm: boolean, segments: number) {
-  const positions: number[] = [];
-  const forwardX = Math.cos(angle);
-  const forwardZ = Math.sin(angle);
-  const point = (t: number, lateral: number, ridge = 0) => {
-    const rise = Math.sin(Math.PI * t) * (palm ? 0.65 : 1.15) - t * t * (palm ? 1.2 : 0.35);
-    return new THREE.Vector3(
-      base.x + forwardX * length * t - forwardZ * lateral,
-      base.y + rise + ridge,
-      base.z + forwardZ * length * t + forwardX * lateral
-    );
-  };
-  const triangle = (a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3) => positions.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
-  for (let i = 0; i < segments; i++) {
-    const t = i / segments;
-    const next = (i + 1) / segments;
-    const mid = (t + next) * 0.5;
-    const w = width * Math.pow(Math.sin(mid * Math.PI), palm ? 0.65 : 0.7);
-    const ribA = point(t, 0, 0.04);
-    const ribB = point(next, 0, 0.04);
-    for (const side of [-1, 1]) {
-      const edgeA = point(t + (next - t) * (palm ? 0.65 : 0.14), side * w * (palm ? 0.87 : 0.9), -0.05);
-      const edgeB = point(next, side * w, -0.1);
-      triangle(ribA, edgeA, ribB);
-      triangle(edgeA, edgeB, ribB);
-    }
-  }
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.computeVertexNormals();
-  return geometry;
-}
-
-function palmGeometry(detail: number) {
-  const builder = new MeshBuilder();
-  const random = seededRandom(52);
-  const height = 8.8;
-  const segments = detail ? 8 : 5;
-  let previous = new THREE.Vector3(0, -0.2, 0);
-  for (let i = 1; i <= segments; i++) {
-    const t = i / segments;
-    const next = new THREE.Vector3(t * t * 1.18, t * height, t * 0.48);
-    builder.branch(previous, next, 0.27 - t * 0.075, 0.25 - t * 0.08, i % 2 ? '#9a8972' : '#87785f', 6);
-    previous = next;
-  }
-  const palette = ['#476b30', '#5e8239', '#6c8a37', '#3f7138'];
-  const count = detail ? 13 : 9;
-  for (let i = 0; i < count; i++) {
-    const angle = i * 2.39996;
-    const origin = previous.clone().add(new THREE.Vector3(0, random() * 0.35 - 0.15, 0));
-    const shape = leaf(angle, 2.85 + random() * 1.25, 0.64 + random() * 0.18, origin, true, detail ? 10 : 6);
-    builder.add(shape, palette[i % palette.length], new THREE.Vector3(), new THREE.Vector3(1, 1, 1), new THREE.Quaternion(), 0.16);
-  }
-  return builder.build();
-}
-
-function bananaGeometry(detail: number) {
-  const builder = new MeshBuilder();
-  const random = seededRandom(561);
-  const top = new THREE.Vector3(0, 2.05, 0);
-  builder.branch(new THREE.Vector3(0, -0.1, 0), top, 0.19, 0.09, '#7a8961');
-  const palette = ['#547e35', '#698e3e', '#719241', '#46793a'];
-  for (let i = 0; i < (detail ? 7 : 5); i++) {
-    const origin = top.clone().add(new THREE.Vector3(0, random() * 0.45 - 0.55, 0));
-    const shape = leaf(i * 2.39996, 1.6 + random() * 1.1, 0.42 + random() * 0.18, origin, false, detail ? 7 : 4);
-    builder.add(shape, palette[i % palette.length], new THREE.Vector3(), new THREE.Vector3(1, 1, 1), new THREE.Quaternion(), 0.12);
-  }
-  return builder.build();
-}
-
-function rockGeometry(detail: number) {
-  const builder = new MeshBuilder();
-  const geometry = new THREE.DodecahedronGeometry(1, detail);
-  const p = geometry.getAttribute('position');
-  for (let i = 0; i < p.count; i++) {
-    const x = p.getX(i);
-    const y = p.getY(i);
-    const z = p.getZ(i);
-    const r = 0.8 + noise(x * 4, z * 4 + y * 3) * 0.45;
-    p.setXYZ(i, x * r, y * r, z * r);
-  }
-  geometry.computeVertexNormals();
-  builder.add(geometry, '#817d6f', new THREE.Vector3(0, 0.03, 0), new THREE.Vector3(1, 0.7, 0.85), new THREE.Quaternion(), 0.3);
-  return builder.build();
-}
-
-function grassGeometry() {
-  const builder = new MeshBuilder();
-  const random = seededRandom(51);
-  const points: number[] = [];
-  for (let i = 0; i < 15; i++) {
-    const angle = random() * Math.PI * 2;
-    const height = 0.20 + random() * 0.55;
-    const x = Math.cos(angle);
-    const z = Math.sin(angle);
-    const width = 0.025 + random() * 0.035;
-    const a = [x * 0.12 - z * width, 0, z * 0.12 + x * width];
-    const b = [x * 0.12 + z * width, 0, z * 0.12 - x * width];
-    const c = [x * 0.21 - z * width, height * 0.61, z * 0.21 + x * width];
-    const d = [x * 0.21 + z * width, height * 0.61, z * 0.21 - x * width];
-    const e = [x * 0.50, height, z * 0.50];
-    points.push(...a, ...b, ...c, ...b, ...d, ...c, ...c, ...d, ...e);
-  }
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
-  geometry.computeVertexNormals();
-  builder.add(geometry, '#819654', new THREE.Vector3(), new THREE.Vector3(1, 1, 1), new THREE.Quaternion(), 0.3);
-  return builder.build();
-}
-
-type Species = 'broad' | 'tall' | 'shrub' | 'palm' | 'banana' | 'rock' | 'grass';
+type Species = 'broad' | 'tall' | 'shrub' | 'palm' | 'banana' | 'fern' | 'grass';
+const speciesList: Species[] = ['broad', 'tall', 'shrub', 'palm', 'banana', 'fern', 'grass'];
 interface Plant {
   x: number;
   y: number;
   z: number;
   scale: number;
+  stretch: number;
   rotation: number;
   tint: number;
 }
-type PlantList = Record<Species, Plant[]>;
-const BLOCK = 192;
-const emptyPlants = (): PlantList => ({ broad: [], tall: [], shrub: [], palm: [], banana: [], rock: [], grass: [] });
 
-function roadsidePlants(route: Route, quality: Quality) {
-  const bins = new Map<string, PlantList>();
-  const random = seededRandom(1129);
-  const spacing = quality === 'low' ? 4.2 : quality === 'medium' ? 2.75 : 2.05;
-  for (let d = 8; d < route.length - 6; d += spacing) {
-    for (const side of [-1, 1]) {
-      const edge = side === 1 ? route.rightEdge(d) : 4;
-      const offset = side * (edge + 3.6 + random() * 14);
-      const p = route.at(d + random() * spacing * 0.65, offset);
-      const closest = route.nearest(p.x, p.z);
-      const actualEdge = closest.offset > 0 ? route.rightEdge(closest.distance) : 4;
-      if (Math.hypot(p.x - closest.point.x, p.z - closest.point.z) < actualEdge + 3.2) continue;
-      const y = route.terrainHeight(p.x, p.z);
-      if (y < 1.8) continue;
-      const bx = Math.floor(p.x / BLOCK) * BLOCK;
-      const bz = Math.floor(p.z / BLOCK) * BLOCK;
-      const key = bx + ',' + bz;
-      let bin = bins.get(key);
-      if (!bin) {
-        bin = emptyPlants();
-        bins.set(key, bin);
-      }
-      const pick = random();
-      const shrubChance = side === -1 ? 0.42 : 0.25;
-      const kind: Species = pick < shrubChance ? 'shrub' : pick < shrubChance + 0.07 ? 'banana' : 'grass';
-      const scale = kind === 'shrub' ? 0.34 + random() * 0.52 : kind === 'banana' ? 0.42 + random() * 0.48 : 0.85 + random() * 1.1;
-      bin[kind].push({ x: p.x, y: y - 0.14, z: p.z, scale, rotation: random() * 6.28, tint: random() });
+const dimensions = {
+  broad: { height: 9.8, spread: 4.7 },
+  tall: { height: 12.2, spread: 3.65 },
+  shrub: { height: 2.5, spread: 1.75 },
+};
+
+function broadleaf(kind: keyof typeof dimensions) {
+  const builder = new MeshBuilder();
+  const random = seededRandom(kind === 'broad' ? 184 : kind === 'tall' ? 291 : 421);
+  const { height, spread } = dimensions[kind];
+  // Short, interlocking shoots hide the bare ground under taller trees.
+  if (kind === 'shrub') {
+    for (let i = 0; i < 6; ++i) {
+      const angle = i * 2.4;
+      const x = Math.cos(angle) * .53, z = Math.sin(angle) * .53;
+      builder.card(new THREE.Vector3(x, .88 + .18 * i, z), 2.7, 2.3,
+        angle, .14 + random() * .6, random() - .5,
+        i % 3 ? atlasTile.compound : atlasTile.broad, .47 + .11 * i);
+    }
+    return builder.build();
+  }
+  const radius = height * 0.027;
+  const root = new THREE.Vector3(0, -0.55, 0);
+  const joint1 = new THREE.Vector3(0.12, height * 0.30, 0.10);
+  const joint2 = new THREE.Vector3(-0.21, height * 0.57, 0.23);
+  const joint3 = new THREE.Vector3(0.08, height * 0.83, -0.18);
+  builder.branch(root, joint1, radius * 1.28, radius * 0.78, 0.84, 7);
+  builder.branch(joint1, joint2, radius * 0.83, radius * 0.52);
+  builder.branch(joint2, joint3, radius * 0.53, radius * 0.14);
+  for (let i = 0; i < 3; i++) {
+    const a = i * 2.39996 + random();
+    const end = new THREE.Vector3(Math.cos(a) * radius * 5, -0.48, Math.sin(a) * radius * 5);
+    builder.branch(new THREE.Vector3(0, 0.65, 0), end, radius * 0.54, radius * 0.14, 0.65, 5);
+  }
+
+  const palette = kind === 'tall'
+    ? [atlasTile.fine, atlasTile.broad, atlasTile.broad2]
+    : [atlasTile.broad, atlasTile.broad2, atlasTile.compound, atlasTile.broad2];
+  const count = 9;
+  for (let i = 0; i < count; i++) {
+    const a = i * 2.399963 + (random() - 0.5) * 0.65;
+    const t = i / count;
+    const reach = spread * (0.53 + random() * 0.24) * (1.06 - t * 0.32);
+    const y = height * (0.42 + t * 0.38 + random() * 0.08);
+    const tip = new THREE.Vector3(Math.cos(a) * reach, y, Math.sin(a) * reach);
+    const fork = new THREE.Vector3(Math.cos(a) * reach * 0.53, y - height * 0.18, Math.sin(a) * reach * 0.55);
+    const start = joint1.clone().lerp(joint2, Math.min(1, 0.12 + t));
+    builder.branch(start, fork, radius * 0.29, radius * 0.13, 0.76, 5);
+    builder.branch(fork, tip, radius * 0.14, radius * 0.036, 0.82, 4);
+
+    const width = spread * (1.08 + random() * 0.38);
+    const cardHeight = width * (kind === 'tall' ? 0.83 : 0.73);
+    const shade = 0.54 + t * 0.49 + random() * 0.12;
+    const cluster = tip.clone().add(new THREE.Vector3(0, cardHeight * 0.12, 0));
+    // Unequal oblique cards are interleaved in three dimensions. Independent
+    // crowns, side branches and gaps avoid both opaque balls and flat tree slabs.
+    builder.card(cluster, width, cardHeight, a, random() * 0.70 - 0.35, (random() - 0.5) * 0.36, palette[i % palette.length], shade);
+    builder.card(cluster.clone().add(new THREE.Vector3(0, 0.16, 0)), width * 0.94, cardHeight * 0.86, a + 1.41, 0.16 + random() * 0.74, 0.1, palette[(i + 1) % palette.length], shade * 0.94);
+    if (i % 2 === 0) {
+      builder.card(cluster.clone().add(new THREE.Vector3(-Math.sin(a) * width * .19, cardHeight * .18, Math.cos(a) * width * .19)),
+        width * .82, cardHeight * .8, a + .61, 1.03 + random() * .39, 0.18, palette[(i + 2) % palette.length], shade * 1.08);
     }
   }
-  return bins;
+  for (let i = 0; i < 3; i++) {
+    builder.card(joint3.clone().add(new THREE.Vector3(Math.cos(i * 2.1) * spread * .19, height * .032, Math.sin(i * 2.1) * spread * .23)),
+      spread * 1.09, spread * .86, i * 2.1, (i === 2 ? 1.08 : 0.25), 0.22, palette[i % palette.length], 1.05);
+  }
+  return builder.build();
 }
 
-export function createVegetation(group: THREE.Group, route: Route, quality: Quality) {
+function treeImpostor(kind: keyof typeof dimensions) {
+  const builder = new MeshBuilder();
+  const { height, spread } = dimensions[kind];
+  const tile = kind === 'broad' ? atlasTile.broadFar : kind === 'tall' ? atlasTile.tallFar : atlasTile.shrubFar;
+  // A single axial billboard faces the moving camera in the vertex shader.
+  // It removes crossed-plane seams and repeated thin edge-on silhouettes.
+  builder.card(new THREE.Vector3(0, height * .48, 0), spread * 2.22, height * 1.08, 0, 0, 0, tile, 0.76);
+  return builder.build();
+}
+
+function frond(builder: MeshBuilder, base: THREE.Vector3, angle: number, length: number, width: number, rise: number, droop: number, tile: number, shade: number) {
+  const points: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  const forward = new THREE.Vector3(Math.cos(angle), 0, Math.sin(angle));
+  const sideways = new THREE.Vector3(-forward.z, 0, forward.x);
+  // A slightly folded, curved leaf surface keeps fern and banana silhouettes
+  // readable from above the bank as well as from the road.
+  const segments = tile === atlasTile.fern ? 2 : 5;
+  for (let i = 0; i <= segments; i++) {
+    const t = i / segments;
+    const center = base.clone().addScaledVector(forward, t * length);
+    center.y += Math.sin(t * Math.PI * .82) * rise - t * t * droop;
+    for (let j = 0; j < 3; j++) {
+      const p = center.clone().addScaledVector(sideways, (j - 1) * width * .5);
+      if (j !== 1) p.y -= width * .1;
+      points.push(p.x, p.y, p.z);
+      uvs.push(j / 2, t);
+    }
+    if (i === segments) continue;
+    for (let j = 0; j < 2; j++) {
+      const a = i * 3 + j;
+      indices.push(a, a + 3, a + 1, a + 1, a + 3, a + 4);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  builder.add(geometry, new THREE.Vector3(), new THREE.Vector3(1, 1, 1), new THREE.Quaternion(), tile, shade, true);
+}
+
+function palmGeometry() {
+  const builder = new MeshBuilder();
+  const random = seededRandom(52);
+  let previous = new THREE.Vector3(0, -0.4, 0);
+  for (let i = 1; i <= 5; i++) {
+    const t = i / 5;
+    const next = new THREE.Vector3(t * t * 1.10, t * 8.2, t * 0.30);
+    builder.branch(previous, next, .29 - t * .1, .27 - t * .1, .95 - t * .1, 7);
+    previous = next;
+  }
+  for (let i = 0; i < 12; i++) {
+    const upper = i > 8;
+    frond(builder, previous, i * 2.39996, 2.6 + random() * 1.1, 1.1 + random() * .35,
+      upper ? 1.65 : .76, upper ? .3 : 1.68, atlasTile.frond, .88 + random() * .2);
+  }
+  return builder.build();
+}
+
+function bananaGeometry() {
+  const builder = new MeshBuilder();
+  const random = seededRandom(561);
+  const top = new THREE.Vector3(0.06, 1.85, 0);
+  builder.branch(new THREE.Vector3(0, -.35, 0), top, .17, .09, .75, 7);
+  for (let i = 0; i < 7; i++) {
+    const origin = top.clone().add(new THREE.Vector3(0, random() * .42 - .38, 0));
+    frond(builder, origin, i * 2.39996, 1.85 + random() * .7, .64 + random() * .33, .7 + random() * .61,
+      .35 + random() * .48, atlasTile.banana, .86 + random() * .28);
+  }
+  return builder.build();
+}
+
+function fernGeometry() {
+  const builder = new MeshBuilder();
+  const random = seededRandom(442);
+  for (let i = 0; i < 6; i++) {
+    frond(builder, new THREE.Vector3(0, .02, 0), i * 2.39996, .9 + random() * .47, .28 + random() * .14,
+      .51 + random() * .25, .17, atlasTile.fern, .9 + random() * .3);
+  }
+  return builder.build();
+}
+
+function grassGeometry() {
+  const builder = new MeshBuilder();
+  for (let i = 0; i < 3; i++) {
+    builder.card(new THREE.Vector3(0, .37, 0), 1.02, .83, i * Math.PI / 3, .12, 0,
+      i % 2 ? atlasTile.grass2 : atlasTile.grass, .97);
+  }
+  return builder.build();
+}
+
+type PlantList = Record<Species, Plant[]>;
+const BLOCK = 128;
+const emptyPlants = (): PlantList => ({ broad: [], tall: [], shrub: [], palm: [], banana: [], fern: [], grass: [] });
+
+interface VegetationBatch {
+  mesh: THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>;
+  plants: Plant[];
+  matrices: Float32Array;
+  colors: Float32Array;
+  x: number;
+  z: number;
+  radius: number;
+  nearOnly: boolean;
+  farOnly: boolean;
+  shadow: boolean;
+}
+
+function lodMaterial(atlas: THREE.Texture, kind: 'near' | 'far' | 'understory', nearDistance: number, maxDistance: number) {
+  const material = new THREE.MeshLambertMaterial({
+    vertexColors: true, map: atlas,
+    alphaTest: kind === 'far' ? 0.28 : 0.38,
+    side: THREE.DoubleSide,
+  });
+  // Fixed screen-space dither fades the simplified crown into the detailed
+  // crown using a complementary threshold, with no transparent sort pass.
+  const nearTest = kind === 'near' ? 'nearWeight' : kind === 'far' ? '1.0 - nearWeight' : '1.0';
+  const fragmentTest = kind === 'far' ? 'noiseValue <= nearWeight || noiseValue > farWeight' :
+    kind === 'near' ? 'noiseValue > nearWeight' : 'noiseValue > farWeight';
+  material.onBeforeCompile = shader => {
+    shader.uniforms.foliageLodRange = { value: new THREE.Vector2(nearDistance - 13, nearDistance + 13) };
+    shader.uniforms.foliageFadeRange = { value: new THREE.Vector2(maxDistance - 44, maxDistance) };
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <fog_vertex>', coastalMist)
+      .replace('#include <common>', `#include <common>
+        uniform vec2 foliageLodRange;
+        uniform vec2 foliageFadeRange;
+        varying float nearWeight;
+        varying float farWeight;`)
+      .replace('#include <project_vertex>', `
+        vec3 plantPosition = (modelMatrix * instanceMatrix[3]).xyz;
+        ${kind === 'far' ? `
+          vec2 toEye = normalize(cameraPosition.xz - plantPosition.xz + vec2(.0001));
+          vec3 right = vec3(toEye.y, 0.0, -toEye.x);
+          vec3 worldVertex = plantPosition + right * position.x * length(instanceMatrix[0].xyz)
+            + vec3(0.0, 1.0, 0.0) * position.y * length(instanceMatrix[1].xyz);
+          vec4 mvPosition = viewMatrix * vec4(worldVertex, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+        ` : '#include <project_vertex>'}
+        float plantDistance = length(plantPosition.xz - cameraPosition.xz);
+        nearWeight = 1.0 - smoothstep(foliageLodRange.x, foliageLodRange.y, plantDistance);
+        farWeight = 1.0 - smoothstep(foliageFadeRange.x, foliageFadeRange.y, plantDistance);
+        if (${nearTest} < 0.001 || farWeight < 0.001) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+        varying float nearWeight;
+        varying float farWeight;`)
+      .replace('#include <normal_fragment_begin>', `#include <normal_fragment_begin>
+        ${kind === 'far' ? 'normal = normalize(mat3(viewMatrix) * vec3(.20, .96, .18));' : 'normal *= faceDirection;'}`)
+      .replace('#include <alphatest_fragment>', `#include <alphatest_fragment>
+        if (nearWeight > 0.001 && nearWeight < .999 || farWeight < .999) {
+          uvec2 pixel = uvec2(gl_FragCoord.xy);
+          uint hashValue = pixel.x * 1597334677u ^ pixel.y * 3812015801u;
+          hashValue ^= hashValue >> 16u;
+          hashValue *= 2246822519u;
+          hashValue ^= hashValue >> 16u;
+          float noiseValue = float(hashValue & 65535u) / 65535.0;
+          if (${fragmentTest}) discard;
+        }`);
+  };
+  material.customProgramCacheKey = () => 'foliage-lod-' + kind;
+  return material;
+}
+
+export function createVegetation(group: THREE.Group, route: Route, quality: Quality, ground: ReturnType<typeof plantingSurface>) {
   const batches: VegetationBatch[] = [];
-  const far: Record<Species, THREE.BufferGeometry> = {
-    broad: broadleaf(0, 0),
-    tall: broadleaf(1, 0),
-    shrub: broadleaf(2, 0),
-    palm: palmGeometry(0),
-    banana: bananaGeometry(0),
-    rock: rockGeometry(0),
-    grass: grassGeometry(),
+  const near: Record<Species, THREE.BufferGeometry> = {
+    broad: broadleaf('broad'), tall: broadleaf('tall'), shrub: broadleaf('shrub'),
+    palm: palmGeometry(), banana: bananaGeometry(), fern: fernGeometry(), grass: grassGeometry(),
   };
-  const near: Record<Species, THREE.BufferGeometry> = quality === 'low' ? far : {
-    broad: broadleaf(0, 1),
-    tall: broadleaf(1, 1),
-    shrub: broadleaf(2, 1),
-    palm: palmGeometry(1),
-    banana: bananaGeometry(1),
-    rock: rockGeometry(1),
-    grass: far.grass,
-  };
+  const far = { broad: treeImpostor('broad'), tall: treeImpostor('tall'), shrub: treeImpostor('shrub') };
   const atlas = foliageAtlas();
-  const solid = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    map: atlas,
-    roughness: 0.94,
-  });
-  const doubleSided = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    map: atlas,
-    side: THREE.DoubleSide,
-    roughness: 0.94,
-  });
-  const cutout = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    map: atlas,
-    alphaTest: 0.43,
-    side: THREE.DoubleSide,
-    roughness: 0.94,
-  });
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minZ = Infinity;
-  let maxZ = -Infinity;
-  const forestRadius = quality === 'low' ? 215 : quality === 'medium' ? 370 : 470;
-  for (let d = 0; d <= route.length; d += 20) {
+  const nearDistance = quality === 'low' ? 51 : quality === 'medium' ? 78 : 108;
+  const maxDistance = quality === 'low' ? 690 : quality === 'medium' ? 850 : 1060;
+  const groundDistance = quality === 'low' ? 98 : quality === 'medium' ? 135 : 190;
+  const nearMaterial = lodMaterial(atlas, 'near', nearDistance, maxDistance);
+  const farMaterial = lodMaterial(atlas, 'far', nearDistance, maxDistance);
+  const understoryMaterial = lodMaterial(atlas, 'understory', nearDistance, groundDistance);
+
+  const bins = new Map<string, PlantList>();
+  const random = seededRandom(1129);
+  const dummy = new THREE.Object3D();
+  const color = new THREE.Color();
+  const forestRadius = quality === 'low' ? 560 : quality === 'medium' ? 700 : 910;
+  const blockFor = (x: number, z: number) => Math.floor(x / BLOCK) * BLOCK + ',' + Math.floor(z / BLOCK) * BLOCK;
+  function addPlant(kind: Species, x: number, y: number, z: number, scale: number, variation = random) {
+    const tree = kind === 'broad' || kind === 'tall' || kind === 'palm';
+    const sink = tree ? .23 : kind === 'grass' || kind === 'fern' ? .035 : .12;
+    y = ground.height(x, z, y + sink) - sink;
+    if (tree || kind === 'shrub' || kind === 'banana') {
+      ground.shade(x, z, (tree ? 4 : 2.5) * scale, tree ? .53 : .36);
+      if (tree) {
+        const projection = 6.5 * scale / sunlight.y;
+        ground.shade(x + sunlight.x * projection, z - sunlight.z * projection, 6 * scale, .35);
+      }
+    }
+    const key = blockFor(x, z);
+    let bin = bins.get(key);
+    if (!bin) {
+      bin = emptyPlants();
+      bins.set(key, bin);
+    }
+    bin[kind].push({ x, y, z, scale, stretch: .85 + variation() * .31, rotation: variation() * 6.283185, tint: variation() });
+  }
+
+  // Dense, irregular understory runs along the road between drainage clearance
+  // and the forest. Cluster masks open small sandy or rocky verge gaps.
+  for (let d = 5; d < route.length - 5; d += 1.55) {
+    for (const side of [-1, 1]) {
+      const s = d + random() * 1.75;
+      const edge = side > 0 ? route.rightEdge(s) : 4;
+      const roadNoise = noise(d / 16, side + 4) * .63 + noise(d / 5, side + 13) * .37;
+      const entries = roadNoise > .48 ? 7 : 4;
+      for (let i = 0; i < entries; i++) {
+        const spread = i < 3 ? 2.8 + random() * 1.45 : 4.2 + random() * 9.5;
+        const p = route.at(s + random() * 1.55, side * (edge + spread));
+        const location = route.nearest(p.x, p.z);
+        const baseEdge = location.offset > 0 ? route.rightEdge(location.distance) : 4;
+        const roadDistance = Math.hypot(p.x - location.point.x, p.z - location.point.z);
+        if (roadDistance < baseEdge + 2.75 || p.x > route.coastX(p.z) - 1.5) continue;
+        const y = route.terrainHeight(p.x, p.z);
+        if (y < 1.5) continue;
+        const slope = Math.hypot(
+          route.terrainHeight(p.x + 1, p.z) - route.terrainHeight(p.x - 1, p.z),
+          route.terrainHeight(p.x, p.z + 1) - route.terrainHeight(p.x, p.z - 1)) / 2;
+        const exposed = terrainRockExposure(p.x, p.z, slope, roadDistance, location.offset);
+        if (random() < exposed * .48 || slope > 2.3) continue;
+        const choice = random();
+        let kind: Species = choice > .51 ? 'grass' : choice > .24 ? 'fern' : 'shrub';
+        if (spread > 5.8 && roadNoise > .55 && choice < .12) kind = 'banana';
+        if (spread < 3.8) kind = choice < .15 ? 'fern' : 'grass';
+        const scale = kind === 'grass' ? .60 + random() * .83 : kind === 'fern' ? .62 + random() * .57 :
+          kind === 'banana' ? .52 + random() * .54 : .53 + random() * .52;
+        const sink = kind === 'grass' || kind === 'fern' ? .045 + Math.min(slope, 1.5) * .06 : .12 + Math.min(slope, 1.5) * .12;
+        addPlant(kind, p.x, y - sink, p.z, scale);
+      }
+    }
+  }
+
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let d = 0; d <= route.length; d += 30) {
     const p = route.sample(d);
     minX = Math.min(minX, p.x);
     maxX = Math.max(maxX, p.x);
     minZ = Math.min(minZ, p.z);
     maxZ = Math.max(maxZ, p.z);
   }
-  const startX = Math.floor((minX - forestRadius) / BLOCK) * BLOCK;
-  const startZ = Math.floor((minZ - forestRadius) / BLOCK) * BLOCK;
-  const endX = maxX + forestRadius;
-  const endZ = maxZ + forestRadius;
-  const spacing = quality === 'low' ? 12.3 : quality === 'medium' ? 9.9 : 9.0;
-  const roadside = roadsidePlants(route, quality);
-  const dummy = new THREE.Object3D();
-  const color = new THREE.Color();
-  let seed = 718;
-  for (let z0 = startZ; z0 < endZ; z0 += BLOCK) {
-    for (let x0 = startX; x0 < endX; x0 += BLOCK) {
-      const centerX = x0 + BLOCK / 2;
-      const centerZ = z0 + BLOCK / 2;
+  for (let z0 = Math.floor((minZ - forestRadius) / BLOCK) * BLOCK; z0 < maxZ + forestRadius; z0 += BLOCK) {
+    for (let x0 = Math.floor((minX - forestRadius) / BLOCK) * BLOCK; x0 < maxX + forestRadius; x0 += BLOCK) {
+      const centerX = x0 + BLOCK / 2, centerZ = z0 + BLOCK / 2;
       const nearest = route.nearest(centerX, centerZ);
-      if (Math.hypot(centerX - nearest.point.x, centerZ - nearest.point.z) > forestRadius + 140) continue;
-      if (x0 > Math.max(route.coastX(z0), route.coastX(z0 + BLOCK)) + 20) continue;
-      const random = seededRandom(seed++);
-      const species = roadside.get(x0 + ',' + z0) ?? emptyPlants();
-      const centerDistance = Math.hypot(centerX - nearest.point.x, centerZ - nearest.point.z);
-      const localSpacing = centerDistance < 210 ? spacing * 0.92 : spacing * 1.08;
-      const count = Math.ceil(BLOCK / localSpacing);
+      const blockDistance = Math.hypot(centerX - nearest.point.x, centerZ - nearest.point.z);
+      if (blockDistance > forestRadius + BLOCK || x0 > Math.max(route.coastX(z0), route.coastX(z0 + BLOCK)) + 10) continue;
+      // Hash the tile coordinate so switching presets preserves nearby tree
+      // positions, orientations and size even when forest coverage expands.
+      const scatter = seededRandom(Math.imul(x0 / BLOCK, 73856093) ^ Math.imul(z0 / BLOCK, 19349663) ^ 718);
+      const spacing = blockDistance < 130 ? 6.4 : blockDistance < 300 ? 7.8 : 10.6;
+      const count = Math.ceil(BLOCK / spacing);
       for (let row = 0; row < count; row++) {
         for (let col = 0; col < count; col++) {
-          const x = x0 + (col + 0.08 + random() * 0.84) * BLOCK / count;
-          const z = z0 + (row + 0.08 + random() * 0.84) * BLOCK / count;
+          const x = x0 + (col + scatter()) * BLOCK / count;
+          const z = z0 + (row + scatter()) * BLOCK / count;
+          if (x > route.coastX(z) - 2) continue;
           const p = route.nearest(x, z);
           const dist = Math.hypot(x - p.point.x, z - p.point.z);
           const roadEdge = p.offset > 0 ? route.rightEdge(p.distance) : 4;
-          if (dist < roadEdge + 5 || dist > forestRadius) continue;
-          const y = route.terrainHeight(x, z);
-          if (y < 2.8 || x > route.coastX(z) - 3) continue;
-          const openVista = p.distance < 510 || (p.distance > 1200 && p.distance < 2070) || p.distance > 2560;
-          const seaSide = x > p.point.x + 3;
-          const hillside = noise(x / 50 + 11, z / 50);
-          const density = seaSide
-            ? (openVista ? 0.37 : 0.59) * THREE.MathUtils.smoothstep(dist, 11, 50)
-            : 0.83 + hillside * 0.16;
-          const gx = (route.terrainHeight(x + 3, z) - route.terrainHeight(x - 3, z)) / 6;
-          const gz = (route.terrainHeight(x, z + 3) - route.terrainHeight(x, z - 3)) / 6;
-          const slope = Math.hypot(gx, gz);
-          if (slope > 0.92 && hillside < 0.48 && random() < 0.13) {
-            const scale = 1 + random() * 1.9;
-            species.rock.push({ x, y: y - scale * 0.43, z, scale, rotation: random() * 6.28, tint: random() });
-            continue;
-          }
-          if (random() > density || slope > 3.0) continue;
-          const typeRandom = random();
-          let type: Species = typeRandom < 0.42 ? 'broad' : typeRandom < 0.74 ? 'tall' : 'shrub';
-          if (y < 42 && typeRandom > 0.87) type = 'palm';
-          else if (dist < 55 && typeRandom > 0.78) type = 'banana';
-          if (seaSide && openVista && dist < 44 && type !== 'palm') type = typeRandom < 0.55 ? 'shrub' : 'banana';
-          if (slope > 1.6 && typeRandom > 0.32) type = 'shrub';
-          let scale = 0.70 + random() * 0.65;
-          if (dist > 120) scale *= 1.15;
-          species[type].push({ x, y: y - 0.15 - Math.min(slope, 1.8) * 0.18, z, scale, rotation: random() * 6.28, tint: random() });
-        }
-      }
-      // Small roadside groundcover follows the curved corridor without obscuring the view.
-      const roadsideCount = quality === 'high' ? 128 : quality === 'medium' ? 82 : 48;
-      if (Math.hypot(centerX - nearest.point.x, centerZ - nearest.point.z) < 145) {
-        for (let i = 0; i < roadsideCount; i++) {
-          const x = x0 + random() * BLOCK;
-          const z = z0 + random() * BLOCK;
-          const p = route.nearest(x, z);
-          const d = Math.hypot(x - p.point.x, z - p.point.z);
-          const roadEdge = p.offset > 0 ? route.rightEdge(p.distance) : 4;
-          if (d < roadEdge + 3.2 || d > 30) continue;
+          if (dist < roadEdge + 8.0 || dist > forestRadius) continue;
           const y = route.terrainHeight(x, z);
           if (y < 2) continue;
-          species.grass.push({ x, y: y - 0.07, z, scale: 0.7 + random() * 1.15, rotation: random() * 6.28, tint: random() });
+          const gx = (route.terrainHeight(x + 2.5, z) - route.terrainHeight(x - 2.5, z)) / 5;
+          const gz = (route.terrainHeight(x, z + 2.5) - route.terrainHeight(x, z - 2.5)) / 5;
+          const slope = Math.hypot(gx, gz);
+          const exposure = terrainRockExposure(x, z, slope, dist, p.offset);
+          if (dist < 35 ? exposure > .74 || slope > 2.0 : slope > 3.6) continue;
+          const canopy = noise(x / 37 + 11, z / 37);
+          const grove = noise(x / 94, z / 94 + 9);
+          const seaSide = x > p.point.x + 3;
+          const openVista = p.distance < 510 || (p.distance > 1200 && p.distance < 2070) || p.distance > 2560;
+          const density = (seaSide && openVista ? .65 : 1.04) *
+            (.72 + canopy * .26 + grove * .18) * (1 - exposure * .70);
+          if (scatter() > density) continue;
+          const pick = scatter();
+          let kind: Species = pick < .59 ? 'broad' : pick < .88 ? 'tall' : 'shrub';
+          if (y < 37 && seaSide && pick > .93) kind = 'palm';
+          if (dist < 45 && pick > .89 && !seaSide) kind = 'banana';
+          if (seaSide && openVista && dist < 38 && kind !== 'palm') kind = pick < .77 ? 'shrub' : 'banana';
+          if (dist < 42 && slope > 1.25 && exposure > .36) kind = 'shrub';
+          let scale = .71 + scatter() * .64 + grove * .27;
+          if (dist > 110) scale *= 1.19;
+          if (dist > 250) scale *= 1.20;
+          if (seaSide && openVista && dist < 45) scale *= .83;
+          const sizeable = kind === 'broad' || kind === 'tall' || kind === 'palm';
+          if (sizeable && dist < roadEdge + 6.5 + scale * 1.4) continue;
+          // Coarse distant terrain is interpolated, so bury the trunk farther
+          // into the hillside where its mesh has a coarser sample interval.
+          const sink = .25 + Math.min(slope, 1.5) * .26 + THREE.MathUtils.smoothstep(dist, 90, 330) * 2.65;
+          addPlant(kind, x, y - sink, z, scale, scatter);
+          if (sizeable && dist < 120 && slope < 1.6) {
+            for (let j = 0; j < 3; j++) {
+              const a = scatter() * Math.PI * 2;
+              const r = 1.6 + scatter() * 3.3;
+              const px = x + Math.cos(a) * r, pz = z + Math.sin(a) * r;
+              const closest = route.nearest(px, pz);
+              const gap = Math.hypot(px - closest.point.x, pz - closest.point.z);
+              if (gap < (closest.offset > 0 ? route.rightEdge(closest.distance) : 4) + 4.3
+                || px > route.coastX(pz) - 2) continue;
+              const ground = route.terrainHeight(px, pz);
+              if (ground < 2) continue;
+              const under = scatter() < .53 ? 'shrub' : scatter() < .68 ? 'fern' : 'grass';
+              addPlant(under, px, ground - .14, pz, .63 + scatter() * .72, scatter);
+            }
+          }
         }
-      }
-      for (const kind of Object.keys(species) as Species[]) {
-        const plants = species[kind];
-        if (!plants.length) continue;
-        const leafy = kind === 'broad' || kind === 'tall' || kind === 'shrub';
-        const opaqueMaterial = leafy || kind === 'rock' ? solid : doubleSided;
-        const nearMaterial = leafy && quality !== 'low' ? cutout : opaqueMaterial;
-        const mesh = new THREE.InstancedMesh(near[kind], nearMaterial, plants.length);
-        for (let i = 0; i < plants.length; i++) {
-          const plant = plants[i];
-          const stretch = plant.scale * (0.86 + random() * 0.32);
-          dummy.position.set(plant.x - centerX, plant.y, plant.z - centerZ);
-          dummy.scale.set(plant.scale, stretch, plant.scale * (0.87 + random() * 0.24));
-          dummy.rotation.set(0, plant.rotation, 0);
-          dummy.updateMatrix();
-          mesh.setMatrixAt(i, dummy.matrix);
-          color.setRGB(0.83 + plant.tint * 0.17, 0.91 + plant.tint * 0.09, 0.80 + plant.tint * 0.20);
-          mesh.setColorAt(i, color);
-        }
-        mesh.position.set(centerX, 0, centerZ);
-        mesh.instanceMatrix.needsUpdate = true;
-        mesh.computeBoundingSphere();
-        mesh.receiveShadow = quality !== 'low';
-        mesh.castShadow = false;
-        group.add(mesh);
-        batches.push({ mesh, x: centerX, z: centerZ, near: near[kind], far: far[kind], nearMaterial, farMaterial: opaqueMaterial });
       }
     }
   }
-  return { batches, geometries: [...new Set([...Object.values(near), ...Object.values(far)])], materials: [solid, doubleSided, cutout] };
+
+  function makeBatch(kind: Species, plants: Plant[], x: number, z: number, geometry: THREE.BufferGeometry, material: THREE.MeshLambertMaterial, nearOnly: boolean, farOnly: boolean) {
+    const mesh = new THREE.InstancedMesh(geometry, material, plants.length);
+    for (let i = 0; i < plants.length; i++) {
+      const plant = plants[i];
+      dummy.position.set(plant.x - x, plant.y, plant.z - z);
+      dummy.scale.set(plant.scale, plant.scale * plant.stretch, plant.scale * (.91 + plant.tint * .19));
+      dummy.rotation.set(0, plant.rotation, 0);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+      const sun = .63 + plant.tint * .39 + .22 * noise(plant.x / 26, plant.z / 21);
+      color.setRGB(sun * (.59 + .21 * plant.tint), sun * .96, sun * (1.10 - .18 * plant.tint));
+      mesh.setColorAt(i, color);
+    }
+    mesh.position.set(x, 0, z);
+    mesh.name = kind + (nearOnly ? '-detail' : farOnly ? '-impostors' : '');
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.instanceColor!.setUsage(THREE.DynamicDrawUsage);
+    mesh.computeBoundingSphere();
+    mesh.receiveShadow = quality === 'high' && !farOnly;
+    mesh.castShadow = false;
+    group.add(mesh);
+    // The source arrays are immutable. Cull individual plants from the submitted
+    // stream as well as chunk bounds, keeping enough padding for camera motion.
+    batches.push({ mesh, plants, matrices: (mesh.instanceMatrix.array as Float32Array).slice(),
+      colors: (mesh.instanceColor!.array as Float32Array).slice(), x, z, radius: BLOCK * Math.SQRT1_2 + 25,
+      nearOnly, farOnly, shadow: kind === 'broad' || kind === 'tall' || kind === 'palm' });
+  }
+
+  for (const [key, plantsBySpecies] of bins) {
+    const [x, z] = key.split(',').map(Number).map(value => value + BLOCK / 2);
+    for (const kind of speciesList) {
+      const plants = plantsBySpecies[kind];
+      if (!plants.length) continue;
+      if (kind === 'broad' || kind === 'tall' || kind === 'shrub') {
+        makeBatch(kind, plants, x, z, near[kind], nearMaterial, true, false);
+        makeBatch(kind, plants, x, z, far[kind], farMaterial, false, true);
+      } else {
+        makeBatch(kind, plants, x, z, near[kind], understoryMaterial, false, false);
+      }
+    }
+  }
+
+  return {
+    geometries: [...Object.values(near), ...Object.values(far)],
+    materials: [nearMaterial, farMaterial, understoryMaterial],
+    update(position: THREE.Vector3) {
+      for (const batch of batches) {
+        const distance = Math.hypot(position.x - batch.x, position.z - batch.z);
+        const nearest = distance - batch.radius;
+        const farthest = distance + batch.radius;
+        batch.mesh.visible = batch.nearOnly
+          ? nearest < nearDistance + 30
+          : batch.farOnly
+            ? nearest < maxDistance + 12 && farthest > nearDistance - 30
+            : nearest < groundDistance + 12;
+        // Only nearby detailed broadleaf/palm trees cast real-time shadows.
+        // This removes distant cutout trees from shadow maps in all presets.
+        batch.mesh.castShadow = quality === 'high' && batch.shadow && !batch.farOnly && nearest < 30;
+        if (!batch.mesh.visible) continue;
+        const limit = batch.nearOnly ? nearDistance + 13 + 21 : batch.farOnly ? maxDistance + 21 : groundDistance + 21;
+        const minimum = batch.farOnly ? Math.max(0, nearDistance - 13 - 21) : 0;
+        // A wholly included bin already contains every original transform.
+        // Reuse its GPU buffers until an edge of the distance band reaches it.
+        if (nearest >= minimum && farthest <= limit && batch.mesh.count === batch.plants.length) continue;
+        const matrices = batch.mesh.instanceMatrix.array as Float32Array;
+        const colors = batch.mesh.instanceColor!.array as Float32Array;
+        let count = 0;
+        for (let i = 0; i < batch.plants.length; i++) {
+          const plant = batch.plants[i];
+          const squared = (plant.x - position.x) ** 2 + (plant.z - position.z) ** 2;
+          if (squared > limit * limit || squared < minimum * minimum) continue;
+          for (let j = 0; j < 16; ++j) matrices[count * 16 + j] = batch.matrices[i * 16 + j];
+          for (let j = 0; j < 3; ++j) colors[count * 3 + j] = batch.colors[i * 3 + j];
+          count++;
+        }
+        batch.mesh.count = count;
+        batch.mesh.visible = count > 0;
+        if (count > 0) {
+          batch.mesh.instanceMatrix.clearUpdateRanges();
+          batch.mesh.instanceMatrix.addUpdateRange(0, count * 16);
+          batch.mesh.instanceMatrix.needsUpdate = true;
+          batch.mesh.instanceColor!.clearUpdateRanges();
+          batch.mesh.instanceColor!.addUpdateRange(0, count * 3);
+          batch.mesh.instanceColor!.needsUpdate = true;
+        }
+      }
+    },
+  };
 }

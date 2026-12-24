@@ -1,0 +1,133 @@
+// Run against an isolated Vite checkout of each revision. No production hooks.
+import { chromium } from '@playwright/test'
+import { mkdir, writeFile } from 'node:fs/promises'
+
+const [folder, port = '5173', task = 'capture', seconds = '35', presets = 'low,medium,high'] = process.argv.slice(2)
+await mkdir(folder, { recursive: true })
+const browser = await chromium.launch({ channel: 'chrome', args: ['--enable-webgl'] })
+const page = await browser.newPage({ viewport: { width: 1280, height: 720 } })
+const errors = []
+page.on('pageerror', e => errors.push(e.message))
+page.on('console', m => { if (m.type() === 'error') errors.push(m.text()) })
+page.on('response', r => { if (r.status() >= 400) errors.push(r.url()) })
+// Intercept Vite's compiled module in this browser only, for exact endpoints
+// (normal recovery keeps the car inside the road) and fixed-step test inputs.
+await page.route('**/src/main.ts*', async route => {
+  const response = await route.fetch()
+  const body = (await response.text())
+    .replace('snapshot: () =>', 'sim, route, camera, scene, renderer, updateCamera, updateVehicle, snapshot: () =>')
+    .replace('sim.step(input, fixedStep)', 'if (!window.freeze) sim.step(window.pilot?.(sim) ?? input, fixedStep)')
+  await route.fulfill({ response, body })
+})
+const save = (name, data) => writeFile(folder + '/' + name + '.json', JSON.stringify(data, null, 2))
+try {
+  await page.goto('http://127.0.0.1:' + port + '/')
+  await page.waitForFunction(() => window.__driveDebug?.sim, null, { timeout: 90000 })
+  await page.locator('#start').click()
+  await page.keyboard.press('KeyH')
+  for (const quality of presets.split(',')) {
+    await page.evaluate(q => {
+      window.freeze = true
+      const d = window.__driveDebug
+      if (d.snapshot().quality !== q) d.setQuality(q)
+    }, quality)
+    await page.locator('#loading').waitFor({ state: 'hidden', timeout: 90000 })
+    await page.waitForTimeout(1300)
+    const poses = []
+    const stops = task === 'capture' ? [500, 0, 1000, 1500, 2000, 2500, 3000, 280]
+      : task === 'extra' ? [12, 585, 1100, 2420, 2477, 2850, 2997]
+      : task === 'traverse' ? [3] : [Number(process.env.START || 420)]
+    for (const s of stops) {
+      for (const [mode, name] of ['chase', 'hood', 'driver'].entries()) {
+        if (mode && (task !== 'capture' || s === 280)) continue
+        const pose = await page.evaluate(async ({ s, mode }) => {
+          const d = window.__driveDebug
+          d.inspect(s, mode, s === 280 ? -1 : 1)
+          const { sim, route, camera } = d
+          // The menu starts at 12 m. For a complete traversal use the same
+          // three-metre bumper setback as the two simulation regression tests.
+          if (s === 3) sim.recover(3)
+          if (s === 0 || s === 3000) {
+            const p = route.sample(s)
+            Object.assign(sim, route.at(s, sim.offset), { distance: s, grade: p.grade, yaw: p.heading })
+          }
+          if (s === 0 || s === 3 || s === 3000) {
+            // Snap via the camera switch before the first animation frame.
+            for (let i = 0; i < 3; ++i) dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyC' }))
+          }
+          for (let i = 0; i < 4; ++i) await new Promise(requestAnimationFrame)
+          return { s, mode, position: camera.position.toArray(), rotation: camera.quaternion.toArray(),
+            fov: camera.fov, ...d.snapshot() }
+        }, { s, mode })
+        poses.push(pose)
+        if (pose.hudVisible || pose.quality !== quality || pose.camera !== mode || pose.distance !== s) {
+          throw Error('Unexpected capture state ' + JSON.stringify(pose))
+        }
+        if (task === 'capture' || task === 'sample' || task === 'extra') {
+          await page.screenshot({ path: folder + '/' + quality + '-' + s + '-' + name + '.jpg', quality: 94 })
+        }
+      }
+    }
+    console.log(quality, poses[0].renderer, poses[0].calls, poses[0].triangles)
+    if (task === 'capture') await save(quality + '-poses', poses)
+    if (task === 'extra') await save(quality + '-extra', poses)
+    if (task === 'bench' || task === 'video' || task === 'traverse') {
+      await page.waitForTimeout(1500)
+      const data = await page.evaluate(async ({ seconds, video, traverse }) => {
+        const d = window.__driveDebug
+        const frames = []
+        let last, start
+        window.pilot = sim => {
+          const v = sim.speed
+          const target = sim.distance + 6 + v * 0.57
+          const p = sim.route.at(target, 1.85)
+          const angle = Math.atan2(p.x - sim.x, p.z - sim.z) - sim.yaw
+          const turn = Math.atan(5.44 * Math.sin(angle) / Math.max(2, Math.hypot(p.x - sim.x, p.z - sim.z)))
+          const delta = Math.max(traverse ? 7 : 0, Math.min(15, Math.sqrt(2.4 / Math.max(0.008, Math.abs(sim.route.sample(target).curvature))))) - v
+          return { throttle: Math.max(0, delta * 0.6 + 0.12), brake: Math.max(0, -delta * 0.45),
+            steer: turn * (1 + v * 0.082) / 0.61, handbrake: false }
+        }
+        if (video) {
+          const recorder = new MediaRecorder(d.renderer.domElement.captureStream(30),
+            { mimeType: 'video/webm;codecs=vp8', videoBitsPerSecond: 6000000 })
+          const chunks = []
+          recorder.ondataavailable = e => chunks.push(e.data)
+          window.movie = new Promise(resolve => {
+            recorder.onstop = () => {
+              const reader = new FileReader()
+              reader.onload = () => resolve(reader.result.split(',')[1])
+              reader.readAsDataURL(new Blob(chunks))
+            }
+          })
+          window.recorder = recorder
+          recorder.start()
+        }
+        window.freeze = false
+        const first = d.snapshot()
+        do {
+          const now = await new Promise(requestAnimationFrame)
+          if (last) frames.push([+(now - last).toFixed(2), d.renderer.info.render.calls,
+            d.renderer.info.render.triangles, +d.sim.distance.toFixed(2)])
+          start ??= now
+          last = now
+        } while (last - start < seconds * 1000 && (!traverse || d.sim.distance < 2995))
+        window.freeze = true
+        window.recorder?.stop()
+        const times = frames.map(f => f[0]).sort((a, b) => b - a)
+        const mean = a => a.reduce((sum, v) => sum + v, 0) / a.length
+        const metric = i => Math.round(mean(frames.map(f => f[i])))
+        const summary = { fps: 1000 / mean(times), low1: 1000 / mean(times.slice(0, Math.ceil(times.length / 100))),
+          ms: mean(times), p99: times[Math.floor(times.length / 100)], calls: metric(1), triangles: metric(2) }
+        return { first, final: d.snapshot(), summary, frames }
+      }, { seconds: Number(seconds), video: task === 'video', traverse: task === 'traverse' })
+      if (task === 'video') await writeFile(folder + '/' + quality + '.webm', Buffer.from(await page.evaluate(() => window.movie), 'base64'))
+      console.log(data.summary, data.final.distance, data.final.collisions)
+      await save(quality + '-' + task, data)
+      if (task === 'traverse' && (data.final.distance < 2995 || data.final.collisions)) throw Error('Traversal failed')
+    }
+    if (errors.length) throw Error(errors.join('\n'))
+  }
+} finally {
+  if (errors.length) console.error(errors)
+  await browser.close()
+}
