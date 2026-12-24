@@ -1,7 +1,8 @@
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import { Route } from './route'
+import { Route, routeMetadata } from './route'
 import { createRoadMaterials, roadShade } from './road-materials'
+import { createRoadsideLandmarks } from './roadside'
 
 type Edge = number | ((s: number) => number)
 const value = (edge: Edge, s: number) => typeof edge === 'number' ? edge : edge(s)
@@ -9,7 +10,7 @@ const value = (edge: Edge, s: number) => typeof edge === 'number' ? edge : edge(
 function strip(route: Route, start: number, end: number, left: Edge, right: Edge,
   yLeft: number, yRight: number, material: THREE.Material, step = 2, across = 1,
   tint = (_s: number, _offset: number, _fraction: number) => 1) {
-  const vertices: number[] = [], uv: number[] = [], indices: number[] = [], shade: number[] = [], colors: number[] = []
+  const vertices: number[] = [], uv: number[] = [], indices: number[] = [], shade: number[] = [], edges: number[] = [], colors: number[] = []
   const n = Math.max(1, Math.ceil((end - start) / step))
   const stride = across + 1
   for (let i = 0; i <= n; i++) {
@@ -27,6 +28,7 @@ function strip(route: Route, start: number, end: number, left: Edge, right: Edge
       vertices.push(p.x, p.y + THREE.MathUtils.lerp(yLeft, yRight, fraction), p.z)
       uv.push(offset / 3.5, s / 3.5)
       shade.push(roadShade(s, offset))
+      edges.push(route.rightEdge(s))
       const tone = tint(s, offset, fraction)
       colors.push(tone, tone, tone)
       if (i < n && j < across) {
@@ -39,6 +41,7 @@ function strip(route: Route, start: number, end: number, left: Edge, right: Edge
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3))
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
   geometry.setAttribute('roadShade', new THREE.Float32BufferAttribute(shade, 1))
+  geometry.setAttribute('roadEdge', new THREE.Float32BufferAttribute(edges, 1))
   geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
   geometry.setIndex(indices)
   geometry.computeVertexNormals()
@@ -99,12 +102,26 @@ function guardrailMesh(route: Route, start: number, end: number, barrier: (s: nu
   return mesh
 }
 
-function signTexture(kind: 'bend' | 'hairpin' | 'lookout' | 'start' | 'finish' | 'stall') {
+type SignKind = 'bend' | 'hairpin' | 'lookout' | 'start' | 'bay' | 'gate' | 'lang-co' | 'lagoon' | 'south' | 'stall' | 'cafe'
+const signText: Partial<Record<SignKind, readonly [string, string]>> = {
+  lookout: ['ĐIỂM NGẮM CẢNH', '200 m  →'],
+  start: ['ĐÈO HẢI VÂN', 'LĂNG CÔ  ↑'],
+  bay: ['VỊNH ĐÀ NẴNG', 'ĐIỂM NGẮM CẢNH'],
+  gate: ['HẢI VÂN QUAN', 'DI TÍCH QUỐC GIA'],
+  'lang-co': ['LĂNG CÔ', 'VỊNH LĂNG CÔ  ↑'],
+  lagoon: ['ĐẦM LẬP AN', 'ĐIỂM DỪNG CHÂN'],
+  south: ['ĐÈO HẢI VÂN', 'ĐÀ NẴNG  ↑'],
+  stall: ['NƯỚC MÍA', 'CÀ PHÊ  •  TRÀ ĐÁ'],
+  cafe: ['CÀ PHÊ LĂNG CÔ', 'TRÀ ĐÁ  •  NƯỚC MÍA'],
+}
+
+function signTexture(kind: SignKind, reverse = false) {
   const canvas = document.createElement('canvas')
   canvas.width = 512
   canvas.height = kind === 'bend' || kind === 'hairpin' ? 512 : 256
   const ctx = canvas.getContext('2d')!
   if (kind === 'bend' || kind === 'hairpin') {
+    if (reverse) ctx.setTransform(-1, 0, 0, 1, canvas.width, 0)
     ctx.beginPath()
     ctx.moveTo(256, 23)
     ctx.lineTo(491, 455)
@@ -129,17 +146,19 @@ function signTexture(kind: 'bend' | 'hairpin' | 'lookout' | 'start' | 'finish' |
     }
     ctx.stroke()
   } else {
-    ctx.fillStyle = kind === 'stall' ? '#eee1b9' : '#1b5966'
+    const refreshment = kind === 'stall' || kind === 'cafe'
+    ctx.fillStyle = refreshment ? '#eee1b9' : '#1b5966'
     ctx.fillRect(0, 0, 512, 256)
     ctx.strokeStyle = '#f4f0d8'
     ctx.lineWidth = 9
     ctx.strokeRect(12, 12, 488, 232)
-    ctx.fillStyle = kind === 'stall' ? '#692e1c' : '#fff9df'
+    ctx.fillStyle = refreshment ? '#692e1c' : '#fff9df'
     ctx.textAlign = 'center'
     ctx.font = 'bold 57px Arial'
-    ctx.fillText({ lookout: 'ĐIỂM NGẮM CẢNH', start: 'ĐÈO HẢI VÂN', finish: 'HẢI VÂN', stall: 'NƯỚC MÍA' }[kind], 256, 107, 460)
+    const [title, detail] = signText[kind]!
+    ctx.fillText(title, 256, 107, 460)
     ctx.font = '32px Arial'
-    ctx.fillText({ lookout: '200 m  →', start: 'HƯỚNG BẮC', finish: 'ĐIỂM NGẮM CẢNH', stall: 'CÀ PHÊ  •  TRÀ ĐÁ' }[kind], 256, 178, 455)
+    ctx.fillText(detail, 256, 178, 455)
   }
   const texture = new THREE.CanvasTexture(canvas)
   texture.colorSpace = THREE.SRGBColorSpace
@@ -191,15 +210,18 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
     ])
     group.add(strip(route, start, end, -5.55, -5.70, -0.109, -0.109, drainDark))
 
-    batch(group, [
-      strip(route, start, end, s => -3.83 + stripeWander(s), s => -3.70 - stripeWander(s), 0.018, 0.018, whitePaint, 1.5),
-      strip(route, start, end, s => 3.70 - stripeWander(s), s => 3.83 + stripeWander(s), 0.018, 0.018, whitePaint, 1.5),
-    ])
+    if (start < 3000) {
+      batch(group, [
+        strip(route, start, end, s => -3.83 + stripeWander(s), s => -3.70 - stripeWander(s), 0.018, 0.018, whitePaint, 1.5),
+        strip(route, start, end, s => 3.70 - stripeWander(s), s => 3.83 + stripeWander(s), 0.018, 0.018, whitePaint, 1.5),
+      ])
+    }
     // Short patches of newer bitumen and swept-over repair boundaries.
     const patches = []
     for (let j = 0; j < 2; j++) {
       const a = start + 18 + j * 59 + 9 * Math.sin(start * 0.37 + j)
       const b = Math.min(a + 3.2 + 2.8 * (1 + Math.sin(a * 0.7)), end - 1)
+      if (b <= a) continue
       const centre = (Math.sin(start * 0.23 + j * 2) < 0 ? -1 : 1) * (1.6 + 0.5 * Math.sin(a))
       const halfWidth = 0.5 + 0.4 * Math.abs(Math.cos(a * 0.13))
       const width = (s: number) => halfWidth * Math.min(1, 0.26 + Math.sin((s - a) / (b - a) * Math.PI) * 2.4)
@@ -225,14 +247,18 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
   }
 
   // A small, non-drivable gravel apron grounds the road's start and its
-  // collision boundary without extending the measured 3 km alignment.
+  // collision boundary without extending the road alignment.
   group.add(strip(route, -8, 0, s => -5.25 - s * 0.12, s => 5.1 + s * 0.12,
     -0.008, -0.008, shoulder, 1, 12))
 
   const weepHoles: { s: number; offset: number; height: number }[] = []
   // Short uphill masonry retaining walls break up the cut faces. Dark
   // courses at the base suggest run-off and accumulated organic staining.
-  for (const [start, end, height] of [[435, 525, 1.1], [1280, 1360, 1.4], [2300, 2430, 1.2]]) {
+  for (const [start, end, height] of [
+    [435, 525, 1.1], [1280, 1360, 1.4], [2300, 2430, 1.2],
+    [5230, 5290, 1.35], [7300, 7370, 1.6], [9105, 9180, 1.8], [9210, 9275, 1.95],
+    [11110, 11210, 1.3], [13106, 13125, 1.6], [13161, 13207, 2.0], [16500, 16560, 1.3],
+  ]) {
     const wall = strip(route, start, end, -6.3, -6.3, -0.38, height, masonry, 2, 4,
       (s, _offset, fraction) => 0.47 + 0.5 * Math.pow(fraction, 0.65) + 0.08 * Math.sin(s * 1.87))
     const uv = wall.geometry.getAttribute('uv')
@@ -302,17 +328,24 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
   }
 
   const pole = new THREE.CylinderGeometry(0.045, 0.065, 2.4, 8)
-  function addSign(s: number, kind: 'bend' | 'hairpin' | 'lookout' | 'start' | 'finish', offset = 5.2) {
+  const signMaterials = new Map<string, THREE.MeshBasicMaterial>()
+  function addSign(s: number, kind: SignKind, offset = 5.2, direction = 1, bendLeft = false) {
     const p = route.sample(s)
     const position = route.at(s, offset)
     const sign = new THREE.Group()
     sign.position.set(position.x, Math.min(position.y - 0.12, route.terrainHeight(position.x, position.z)), position.z)
-    sign.rotation.y = p.heading + Math.PI
+    sign.rotation.y = p.heading + (direction > 0 ? Math.PI : 0)
     const stand = new THREE.Mesh(pole, metal)
     stand.position.y = 1.2
     const triangular = kind === 'bend' || kind === 'hairpin'
-    const face = new THREE.Mesh(new THREE.PlaneGeometry(triangular ? 0.95 : 1.8, triangular ? 0.95 : 0.9),
-      new THREE.MeshBasicMaterial({ map: signTexture(kind), transparent: triangular, alphaTest: 0.5, side: THREE.DoubleSide }))
+    const key = kind + (bendLeft ? '-left' : '')
+    let material = signMaterials.get(key)
+    if (!material) {
+      material = new THREE.MeshBasicMaterial({ map: signTexture(kind, bendLeft), alphaTest: 0.5 })
+      signMaterials.set(key, material)
+    }
+    const width = triangular ? 0.95 : kind === 'gate' || kind === 'lagoon' ? 2.85 : 1.8
+    const face = new THREE.Mesh(new THREE.PlaneGeometry(width, triangular ? 0.95 : width / 2), material)
     face.position.set(0, 2.05, 0.055)
     sign.add(stand, face)
     group.add(sign)
@@ -323,45 +356,122 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
   addSign(1440, 'bend')
   addSign(2065, 'hairpin')
   addSign(2660, 'lookout')
-  addSign(2967, 'finish', 10.2)
+  addSign(2967, 'bay', 10.7)
+  addSign(9040, 'hairpin', 5.2, 1, true)
+  addSign(9345, 'hairpin', -5.1, -1)
+  addSign(routeMetadata.heritageGateDistance - 58, 'gate')
+  addSign(routeMetadata.heritageGateDistance + 153, 'gate', -5.1, -1)
+  addSign(12995, 'hairpin', 5.2, 1)
+  addSign(13285, 'hairpin', -5.1, -1, true)
+  addSign(routeMetadata.langCoViewpointDistance - 128, 'lang-co')
+  addSign(19444, 'lagoon')
+  addSign(19675, 'south', -5.1, -1)
+  addSign(19787, 'lagoon', edge(19787) + 1.45)
+
+  const stoneGeometry = new THREE.BoxGeometry(0.47, 0.69, 0.33)
+  const stoneCapGeometry = new THREE.CylinderGeometry(0.24, 0.24, 0.34, 12, 1, false, -Math.PI / 2, Math.PI)
+    .rotateX(-Math.PI / 2)
+  const markerAtlas = document.createElement('canvas')
+  markerAtlas.width = 96
+  markerAtlas.height = 1024
+  const labels = markerAtlas.getContext('2d')!
+  labels.textAlign = 'center'
+  labels.fillStyle = '#dfdbc8'
+  labels.fillRect(0, 0, markerAtlas.width, markerAtlas.height)
+  labels.fillStyle = '#2b3029'
+  for (let km = 4; km <= 19; km++) {
+    const row = (km - 4) * 64
+    labels.font = 'bold 17px Arial'
+    labels.fillText('ĐÈO', 48, row + 22)
+    labels.font = 'bold 25px Arial'
+    labels.fillText(`Km ${km}`, 48, row + 48)
+  }
+  const markerMap = new THREE.CanvasTexture(markerAtlas)
+  markerMap.colorSpace = THREE.SRGBColorSpace
+  const markerLabel = new THREE.MeshStandardMaterial({ map: markerMap, roughness: 0.93 })
+  for (let km = 4; km <= 19; km++) {
+    const s = 1000 * km
+    const site = route.at(s, edge(s) + 1.16)
+    site.y = route.terrainHeight(site.x, site.z) - 0.12
+    const stone = new THREE.Group()
+    stone.position.copy(site)
+    stone.rotation.y = route.sample(s).heading
+    const base = new THREE.Mesh(stoneGeometry, white)
+    base.position.y = 0.34
+    const cap = new THREE.Mesh(stoneCapGeometry, red)
+    cap.position.y = 0.68
+    stone.add(base, cap)
+    const face = new THREE.PlaneGeometry(0.455, 0.44)
+    const uv = face.getAttribute('uv')
+    for (let i = 0; i < uv.count; i++) {
+      // The root is mirrored and the stone is legible in either direction.
+      uv.setXY(i, 1 - uv.getX(i), (19 - km + uv.getY(i)) / 16)
+    }
+    for (const direction of [-1, 1]) {
+      const marker = new THREE.Mesh(face, markerLabel)
+      marker.position.set(0, 0.40, direction * 0.167)
+      if (direction < 0) marker.rotation.y = Math.PI
+      stone.add(marker)
+    }
+    group.add(stone)
+  }
 
   // Modest open-front refreshment stand on the uphill shoulder.
-  const stall = new THREE.Group()
-  const site = route.at(2902, -8.5)
-  site.y = route.terrainHeight(site.x, site.z) + 0.14
-  stall.position.copy(site)
-  stall.rotation.y = route.sample(2902).heading + Math.PI / 2
   const wood = new THREE.MeshStandardMaterial({ color: 0x81563d, roughness: 1 })
   const roof = new THREE.MeshStandardMaterial({ color: 0x774b35, roughness: 0.86 })
   const wall = new THREE.MeshStandardMaterial({ color: 0xd4c5a4, roughness: 1 })
-  function box(w: number, h: number, d: number, x: number, y: number, z: number, material: THREE.Material) {
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material)
-    mesh.position.set(x, y, z)
-    mesh.castShadow = true
-    mesh.receiveShadow = true
-    stall.add(mesh)
-    return mesh
+  function addStall(s: number, offset: number, kind: 'stall' | 'cafe') {
+    const stall = new THREE.Group()
+    const site = route.at(s, offset)
+    site.y = route.terrainHeight(site.x, site.z) + 0.14
+    stall.position.copy(site)
+    stall.rotation.y = route.sample(s).heading + Math.PI / 2
+    const pieces = new Map<THREE.Material, THREE.Mesh[]>()
+    function box(w: number, h: number, d: number, x: number, y: number, z: number, material: THREE.Material, tilt = 0) {
+      const geometry = new THREE.BoxGeometry(w, h, d).rotateX(tilt).translate(x, y, z)
+      const mesh = new THREE.Mesh(geometry, material)
+      mesh.receiveShadow = true
+      const list = pieces.get(material)
+      if (list) list.push(mesh)
+      else pieces.set(material, [mesh])
+    }
+    box(3.7, 0.35, 2.6, 0, 0.04, 0, concrete)
+    box(3.3, 2.35, 0.16, 0, 1.35, -1.05, wall)
+    box(0.13, 2.3, 2.0, -1.59, 1.32, 0, wall)
+    box(0.13, 2.3, 2.0, 1.59, 1.32, 0, wall)
+    for (const x of [-1.62, 1.62]) box(0.14, 2.47, 0.14, x, 1.38, 1.1, wood)
+    box(3.1, 0.9, 0.56, 0, 0.66, 0.72, wood)
+    box(3.7, 0.15, 3.1, 0, 2.62, 0.06, roof, -0.10)
+    for (let x = -1.8; x <= 1.8; x += 0.18) {
+      box(0.035, 0.065, 3.1, x, 2.70, 0.06, metal, -0.10)
+    }
+    const stallSign = new THREE.Mesh(new THREE.PlaneGeometry(2.1, 0.6),
+      new THREE.MeshBasicMaterial({ map: signTexture(kind) }))
+    stallSign.position.set(0, 2.29, 1.25)
+    stall.add(stallSign)
+    for (let i = 0; i < 3; i++) {
+      box(0.38, 0.36, 0.38, -1.1 + i * 1.1, 0.34, 1.72, i === 1 ? red : wood)
+    }
+    if (kind === 'cafe') {
+      const frontCorners = [-1.8, 1.8].map(x => stall.localToWorld(new THREE.Vector3(x, 0, 2.30)))
+      const minGround = Math.min(...frontCorners.map(p => route.terrainHeight(p.x, p.z)))
+      const footing = Math.max(0.35, site.y - minGround + 0.25)
+      box(3.76, footing, 3.58, 0, 0.08 - footing / 2, 0.57, concrete)
+      box(3.8, 0.09, 1.32, 0, 2.32, 1.74, roof, 0.16)
+      box(0.07, 2.31, 0.08, -1.72, 1.24, 2.28, wood)
+      box(0.07, 2.31, 0.08, 1.72, 1.24, 2.28, wood)
+      box(2.16, 0.64, 0.09, 0, 2.13, 2.33, wood)
+      stallSign.position.set(0, 2.13, 2.382)
+    }
+    for (const list of pieces.values()) batch(stall, list)
+    for (const child of stall.children) child.castShadow = child !== stallSign
+    group.add(stall)
   }
-  box(3.7, 0.35, 2.6, 0, 0.04, 0, concrete)
-  box(3.3, 2.35, 0.16, 0, 1.35, -1.05, wall)
-  box(0.13, 2.3, 2.0, -1.59, 1.32, 0, wall)
-  box(0.13, 2.3, 2.0, 1.59, 1.32, 0, wall)
-  for (const x of [-1.62, 1.62]) box(0.14, 2.47, 0.14, x, 1.38, 1.1, wood)
-  box(3.1, 0.9, 0.56, 0, 0.66, 0.72, wood)
-  box(3.7, 0.15, 3.1, 0, 2.62, 0.06, roof).rotation.x = -0.10
-  for (let x = -1.8; x <= 1.8; x += 0.18) {
-    box(0.035, 0.065, 3.1, x, 2.70, 0.06, metal).rotation.x = -0.10
-  }
-  const stallSign = new THREE.Mesh(new THREE.PlaneGeometry(2.1, 0.6),
-    new THREE.MeshBasicMaterial({ map: signTexture('stall'), side: THREE.DoubleSide }))
-  stallSign.position.set(0, 2.29, 1.25)
-  stall.add(stallSign)
-  for (let i = 0; i < 3; i++) {
-    box(0.38, 0.36, 0.38, -1.1 + i * 1.1, 0.34, 1.72, i === 1 ? red : wood)
-  }
-  group.add(stall)
+  addStall(2902, -8.5, 'stall')
+  addStall(19740, -8.8, 'cafe')
+  createRoadsideLandmarks(group, route, { concrete, masonry, metal, wood })
 
-  // Low safety railing along the end of the lookout preserves the panorama.
+  // Low safety railing keeps the lagoon visible at the northern turnaround.
   const endPoint = route.sample(route.length)
   const endWidth = barrier(route.length) + 4.8
   const end = new THREE.Mesh(new THREE.BoxGeometry(endWidth, 0.28, 0.32), concrete)
@@ -374,7 +484,7 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
   endRail.position.y += 0.58
   endRail.rotation.y = endPoint.heading
   group.add(endRail)
-  for (let offset = -4; offset <= 10; offset += 2) {
+  for (let offset = -4; offset <= barrier(route.length); offset += 2) {
     const support = new THREE.Mesh(postGeometry, metal)
     support.position.copy(route.at(route.length, offset))
     support.position.y += 0.33
@@ -384,6 +494,9 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
   const parkingLines = []
   for (let s = 2910; s < 2980; s += 6.5) {
     parkingLines.push(strip(route, s, s + 0.13, 4.6, 8.7, 0.018, 0.018, whitePaint, 1))
+  }
+  for (let s = 19747; s < 19782; s += 5) {
+    parkingLines.push(strip(route, s, s + 0.13, 8.6, 13.4, 0.018, 0.018, whitePaint, 1))
   }
   batch(group, parkingLines)
   return group

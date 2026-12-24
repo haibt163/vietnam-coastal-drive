@@ -2,14 +2,14 @@ import * as THREE from 'three'
 import { createEnvironment } from './environment'
 import { createRoad } from './road'
 import { roadShade } from './road-materials'
-import { Route, clamp, wrapAngle } from './route'
+import { Route, clamp, smoothstep, wrapAngle } from './route'
 import { Simulation, type DriveInput } from './simulation'
 import { createVehicle } from './vehicle'
 import { createCarShadow } from './car-shadow'
 import { DriveAudio } from './audio'
 import { qualitySettings, type Quality } from './quality'
 import { createSky, horizon, sunlight } from './sky'
-import { mountUI, element, show, showQuality } from './ui'
+import { mountUI, element, routeSectionName, show, showQuality } from './ui'
 import './style.css'
 
 mountUI(document.querySelector<HTMLElement>('#app')!)
@@ -38,7 +38,10 @@ function main() {
   element('view').appendChild(renderer.domElement)
   const scene = new THREE.Scene()
   scene.background = new THREE.Color(horizon)
-  scene.fog = new THREE.FogExp2(horizon, 0.00052)
+  const atmosphere = new THREE.FogExp2(horizon, 0.00052)
+  const coastalHaze = new THREE.Color(horizon)
+  const ridgeHaze = new THREE.Color(0xbfcfd4)
+  scene.fog = atmosphere
   THREE.DefaultLoadingManager.onLoad = () => show('loading', false)
   THREE.DefaultLoadingManager.onError = url => {
     show('loading', false)
@@ -72,6 +75,7 @@ function main() {
   // Cull by each section's spatial bounds, including across the switchback.
   // A nearby section can be hundreds of metres away along the alignment.
   road.updateWorldMatrix(true, true)
+  road.traverse(object => { object.matrixAutoUpdate = false })
   const sections = road.children.map(object => {
     const bounds = new THREE.Box3().setFromObject(object).getBoundingSphere(new THREE.Sphere())
     bounds.center.x *= -1 // back to logical road space
@@ -91,6 +95,7 @@ function main() {
   const desiredCamera = new THREE.Vector3()
   const desiredLook = new THREE.Vector3()
   const look = new THREE.Vector3()
+  const cabinUp = new THREE.Vector3()
   const logicalPosition = new THREE.Vector3()
   const shadowPosition = new THREE.Vector3(Infinity, 0, Infinity)
   let lastShadowYaw = 0
@@ -105,6 +110,8 @@ function main() {
   let maxFrameMs = 0
   let completedMaxFrameMs = 0
   let lastHudUpdate = 0
+  let facingNorth = true
+  let coastalExposure = 1
   const fixedStep = 1 / 60
   const controls: DriveInput = { throttle: 0, brake: 0, steer: 0, handbrake: false }
 
@@ -167,31 +174,39 @@ function main() {
       const trailing = 8.6 + Math.abs(sim.speed) * 0.06
       const cx = sim.x - sin * trailing
       const cz = sim.z - cos * trailing
-      let cy = Math.max(sim.y + 3.0 + Math.abs(sim.speed) * 0.021, route.terrainHeight(cx, cz) + 1.25)
-      // Sample the sight line so cut slopes cannot hide the car.
-      for (let t = 0.25; t < 1; t += 0.25) {
-        const ground = route.terrainHeight(sim.x + (cx - sim.x) * t, sim.z + (cz - sim.z) * t)
-        cy = Math.max(cy, sim.y + 1.1 + (ground + 0.7 - sim.y - 1.1) / t)
-      }
-      desiredCamera.set(-cx, cy, cz)
+      desiredCamera.set(-cx, sim.y + 3.0 + Math.abs(sim.speed) * 0.021, cz)
       desiredLook.set(-(sim.x + sin * 11), sim.y + 1.7 + sim.grade * 11, sim.z + cos * 11)
     } else {
-      const forward = cameraMode === 1 ? 1.13 : 0.07
-      const side = cameraMode === 1 ? 0 : -0.30
-      const height = cameraMode === 1 ? 1.32 : 1.33
-      desiredCamera.set(
-        -(sim.x + sin * forward + cos * side),
-        sim.y + height + sim.grade * forward,
-        sim.z + cos * forward - sin * side,
-      )
-      desiredLook.set(desiredCamera.x - sin * 24, desiredCamera.y + sim.grade * 24, desiredCamera.z + cos * 24)
+      const hood = cameraMode === 1
+      const forward = hood ? 1.13 : 0.07
+      const side = hood ? 0 : 0.34
+      const height = hood ? 1.32 : 1.31
+      vehicle.cabin.updateWorldMatrix(true, false)
+      desiredCamera.set(side, height, forward).applyMatrix4(vehicle.cabin.matrixWorld)
+      desiredLook.set(side, height, forward + 24).applyMatrix4(vehicle.cabin.matrixWorld)
+      cabinUp.set(0, 1, 0).transformDirection(vehicle.cabin.matrixWorld)
     }
     const blend = snapCamera || (started && cameraMode !== 0)
       ? 1 : 1 - Math.exp(-dt * 7.2)
     camera.position.lerp(desiredCamera, blend)
     look.lerp(desiredLook, blend)
+    camera.up.set(0, 1, 0)
     if (cameraMode === 0 || !started) {
-      camera.position.y = Math.max(camera.position.y, route.terrainHeight(-camera.position.x, camera.position.z) + 0.75)
+      // Check the final, smoothed position. Smoothing can swing the boom
+      // across a cut slope even when the unsmoothed pose clears it.
+      const dx = -camera.position.x - sim.x
+      const dz = camera.position.z - sim.z
+      const anchorY = sim.y + 1.1
+      for (let i = 1; i <= 5; i++) {
+        const t = i / 5
+        const clearance = i === 5 ? 1.25 : 0.7
+        const x = sim.x + dx * t
+        const z = sim.z + dz * t
+        const ground = environment.groundHeight(x, z) ?? route.terrainHeight(x, z)
+        camera.position.y = Math.max(camera.position.y, anchorY + (ground + clearance - anchorY) / t)
+      }
+    } else {
+      camera.up.lerp(cabinUp, 0.65)
     }
     camera.lookAt(look)
     sky.position.copy(camera.position)
@@ -201,7 +216,7 @@ function main() {
   function updateVehicle(dt: number) {
     vehicle.group.position.set(-sim.x, sim.y, sim.z)
     vehicle.group.rotation.y = -sim.yaw
-    vehicle.update(sim.speed, -sim.steer, sim.braking, paused ? 0 : dt, -sim.grade, -sim.roll,
+    vehicle.update(sim.speed, -sim.steer, sim.braking, paused ? 0 : dt, -sim.grade, -sim.pitch, -sim.roll,
       roadShade(sim.distance, sim.offset))
     contactShadow.position.set(-sim.x, sim.y + 0.046, sim.z)
     const shade = contactShadow.material.uniforms.offset.value
@@ -235,13 +250,28 @@ function main() {
 
   function updateHUD() {
     const distance = clamp(sim.distance, 0, route.length)
+    const ridgeMoisture = smoothstep(390, 470, sim.y)
+    atmosphere.density = 0.00052 + ridgeMoisture * 0.000045
+    atmosphere.color.copy(coastalHaze).lerp(ridgeHaze, ridgeMoisture)
+    sky.material.uniforms.haze.value.copy(atmosphere.color)
+    const alignment = Math.cos(wrapAngle(sim.yaw - route.sample(distance).heading))
+    if (Math.abs(alignment) > 0.25) facingNorth = alignment > 0
+    coastalExposure = 1 - smoothstep(70, 430, route.shoreDistance(sim.x, sim.z) + sim.y * 1.2)
     element('speed').textContent = String(Math.round(Math.abs(sim.speed) * 3.6))
     element('gear').textContent = sim.speed < -0.2 ? 'R' : 'D'
     element('distance').textContent = `${(distance / 1000).toFixed(2)} km`
-    element('remaining').textContent = `${((route.length - distance) / 1000).toFixed(2)} km remaining`
+    const remaining = facingNorth ? route.length - distance : distance
+    const destination = facingNorth ? 'Lăng Cô' : 'Đà Nẵng'
+    element('route-section').textContent = routeSectionName(distance)
+    element('remaining').textContent = `${(remaining / 1000).toFixed(2)} km to ${destination}`
     element('progress-fill').style.width = `${distance / route.length * 100}%`
     show('cruise', sim.cruise !== null)
-    show('finish-notice', distance > route.length - 65 && Math.abs(sim.speed) < 3)
+    const atDestination = remaining < 65 && Math.abs(sim.speed) < 3
+    if (atDestination) {
+      element('finish-heading').textContent = `YOU'VE REACHED ${destination.toLocaleUpperCase('vi')}`
+      element('finish-detail').textContent = facingNorth ? 'Take a moment by the lagoon.' : 'Take a moment by Đà Nẵng Bay.'
+    }
+    show('finish-notice', atDestination)
     if (statsVisible) {
       element('stats').textContent = `${fps.toFixed(0)} FPS · ${renderer.info.render.calls} calls · ${Math.round(renderer.info.render.triangles / 1000)}k tris`
     }
@@ -377,7 +407,9 @@ function main() {
     }
     updateVehicle(dt)
     updateCamera(dt)
-    audio.update(started && !paused ? sim.speed : 0, started && !paused ? sim.load : 0, sim.braking, dt)
+    const driving = started && !paused
+    audio.update(driving ? sim.speed : 0, driving ? sim.load : 0, sim.braking, dt,
+      driving ? Math.abs(sim.lateralAcceleration) : 0, coastalExposure)
     renderer.render(scene, camera)
     frames++
     frameWindow += realDt
@@ -403,24 +435,48 @@ function main() {
     const gl = renderer.getContext()
     const debugInfo = gl.getExtension('WEBGL_debug_renderer_info')
     const rendererName = debugInfo ? gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
+    const sightline = new THREE.Raycaster()
     Object.assign(window, {
       __driveDebug: {
         snapshot: () => ({
-          speed: sim.speed, distance: sim.distance, offset: sim.offset, yaw: sim.yaw,
+          speed: sim.speed, distance: sim.distance, offset: sim.offset, yaw: sim.yaw, vehicleY: sim.y,
+          routeLength: route.length, facingNorth, grade: sim.grade,
           collisions: sim.collisions, camera: cameraMode, quality, started, paused,
           muted, hudVisible, cruise: sim.cruise, fps, maxFrameMs: completedMaxFrameMs, audio: audio.state,
           renderer: rendererName, calls: renderer.info.render.calls,
           triangles: renderer.info.render.triangles, textures: renderer.info.memory.textures,
           geometries: renderer.info.memory.geometries,
-          cameraClearance: camera.position.y - route.terrainHeight(-camera.position.x, camera.position.z),
+          environment: environment.stats(),
+          bufferWidth: gl.drawingBufferWidth, bufferHeight: gl.drawingBufferHeight,
+          renderedGround: environment.groundHeight(sim.x, sim.z),
+          cameraClearance: camera.position.y - (environment.groundHeight(-camera.position.x, camera.position.z)
+            ?? route.terrainHeight(-camera.position.x, camera.position.z)),
           cameraMountError: camera.position.distanceTo(desiredCamera),
         }),
+        cameraAudit: () => {
+          if (cameraMode !== 0) {
+            const eye = vehicle.cabin.worldToLocal(camera.position.clone())
+            const direction = camera.getWorldDirection(new THREE.Vector3())
+            const forward = new THREE.Vector3(0, 0, 1).transformDirection(vehicle.cabin.matrixWorld)
+            sightline.set(camera.position, direction)
+            sightline.far = 2.6
+            return { eye: eye.toArray(), alignment: direction.dot(forward), blocked: sightline.intersectObject(vehicle.cabin).length > 0 }
+          }
+          const direction = vehicle.group.position.clone().add(new THREE.Vector3(0, 1.1, 0)).sub(camera.position)
+          sightline.far = direction.length()
+          sightline.set(camera.position, direction.normalize())
+          const near = sections.filter(({ object, bounds }) => object.visible
+            && logicalPosition.distanceToSquared(bounds.center) <= (bounds.radius + sightline.far) ** 2)
+          return { eye: null, alignment: null, blocked: near.some(({ object }) => sightline.intersectObject(object).length > 0) }
+        },
         inspect: (distance: number, mode = 0, direction = 1) => {
           started = true
           paused = false
           sim.recover(distance < 12 ? 12 : distance, direction)
           changeCamera(mode)
           syncMenus()
+          logicalPosition.set(sim.x, sim.y, sim.z)
+          environment.flush(logicalPosition)
           updateVehicle(0)
           updateCamera(0)
           updateHUD()

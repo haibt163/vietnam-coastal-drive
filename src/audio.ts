@@ -118,12 +118,13 @@ export class DriveAudio {
     return { filter, level };
   }
 
-  update(speed: number, throttle: number, braking: boolean, dt: number): void {
+  update(speed: number, throttle: number, braking: boolean, dt: number, lateralAcceleration = 0, coastalExposure = 1): void {
     if (!this.context || !this.engine || !this.wind || !this.road || !this.coastal) return;
     const now = this.context.currentTime;
     const magnitude = Math.abs(speed);
-    const velocity = clamp(magnitude / 26, 0, 1);
+    const velocity = clamp(magnitude / 29.2, 0, 1);
     const load = clamp(throttle, 0, 1);
+    const tyreLoad = clamp(Math.abs(lateralAcceleration) / 7.4, 0, 1);
     const engineFrequency = 30 + magnitude * 1.9 + 9 * load;
     // Time constants prevent abrupt pitch or volume steps while braking or accelerating.
     this.engine.fundamental.frequency.setTargetAtTime(engineFrequency, now, 0.09);
@@ -131,13 +132,13 @@ export class DriveAudio {
     this.engine.grit.frequency.setTargetAtTime(engineFrequency * 3.01, now, 0.09);
     this.engine.filter.frequency.setTargetAtTime(180 + 290 * load + 240 * velocity, now, 0.2);
     this.engine.level.gain.setTargetAtTime(0.070 + 0.10 * load + 0.027 * velocity, now, 0.16);
-    this.road.filter.frequency.setTargetAtTime(280 + velocity * 720, now, 0.2);
-    this.road.level.gain.setTargetAtTime(velocity * (0.16 + (braking ? 0.045 : 0)), now, 0.18);
+    this.road.filter.frequency.setTargetAtTime(280 + velocity * 720 + tyreLoad * 145, now, 0.2);
+    this.road.level.gain.setTargetAtTime(velocity * (0.16 + tyreLoad * 0.05 + (braking ? 0.045 : 0)), now, 0.18);
     this.wind.filter.frequency.setTargetAtTime(650 + 720 * velocity, now, 0.24);
     this.wind.level.gain.setTargetAtTime(0.22 * velocity ** 1.8, now, 0.25);
     this.ambienceTime += dt;
     const swell = 0.6 + 0.24 * Math.sin(this.ambienceTime * 0.49) + 0.16 * Math.sin(this.ambienceTime * 0.26);
-    this.coastal.level.gain.setTargetAtTime((0.065 - velocity * 0.048) * swell, now, 0.4);
+    this.coastal.level.gain.setTargetAtTime((0.065 - velocity * 0.048) * swell * clamp(coastalExposure, 0, 1), now, 0.55);
     this.birdTime -= dt;
     if (this.birdTime <= 0 && magnitude < 8 && !this.muted) {
       this.bird();

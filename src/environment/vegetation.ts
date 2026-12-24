@@ -1,7 +1,8 @@
 import * as THREE from 'three';
+import { isOpenVista, openVistaStrength } from '../route';
 import type { Route } from '../route';
 import type { Quality } from '../quality';
-import { noise, seededRandom, terrainRockExposure, type plantingSurface } from './terrain';
+import { noise, seededRandom, terrainRockExposure, type PlantingSurface } from './terrain';
 import { coastalMist, sunlight } from '../sky';
 import { atlasTile, foliageAtlas, mapAtlasUV } from './foliage-texture';
 
@@ -79,6 +80,7 @@ class MeshBuilder {
 type Species = 'broad' | 'tall' | 'shrub' | 'palm' | 'banana' | 'fern' | 'grass';
 const speciesList: Species[] = ['broad', 'tall', 'shrub', 'palm', 'banana', 'fern', 'grass'];
 interface Plant {
+  kind: Species;
   x: number;
   y: number;
   z: number;
@@ -158,14 +160,21 @@ function broadleaf(kind: keyof typeof dimensions) {
   return builder.build();
 }
 
-function treeImpostor(kind: keyof typeof dimensions) {
-  const builder = new MeshBuilder();
-  const { height, spread } = dimensions[kind];
-  const tile = kind === 'broad' ? atlasTile.broadFar : kind === 'tall' ? atlasTile.tallFar : atlasTile.shrubFar;
-  // A single axial billboard faces the moving camera in the vertex shader.
-  // It removes crossed-plane seams and repeated thin edge-on silhouettes.
-  builder.card(new THREE.Vector3(0, height * .48, 0), spread * 2.22, height * 1.08, 0, 0, 0, tile, 0.76);
-  return builder.build();
+function treeImpostor() {
+  // All three distant species share a plane. Their width, height and atlas
+  // cell are per-instance so a block submits one distant canopy draw.
+  const geometry = new THREE.PlaneGeometry(1, 1).translate(0, 0.48 / 1.08, 0);
+  const uv = geometry.getAttribute('uv');
+  const colors = new Float32Array(uv.count * 3);
+  for (let i = 0; i < uv.count; i++) {
+    const v = uv.getY(i);
+    const shade = 0.76 * (0.45 + 0.92 * v);
+    colors.fill(shade, 3 * i, 3 * i + 3);
+    const [uAtlas, vAtlas] = mapAtlasUV(uv.getX(i), v, atlasTile.broadFar);
+    uv.setXY(i, uAtlas, vAtlas);
+  }
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return geometry;
 }
 
 function frond(builder: MeshBuilder, base: THREE.Vector3, angle: number, length: number, width: number, rise: number, droop: number, tile: number, shade: number) {
@@ -255,11 +264,48 @@ type PlantList = Record<Species, Plant[]>;
 const BLOCK = 128;
 const emptyPlants = (): PlantList => ({ broad: [], tall: [], shrub: [], palm: [], banana: [], fern: [], grass: [] });
 
+interface BlockInfo {
+  key: string;
+  bx: number;
+  bz: number;
+  x0: number;
+  z0: number;
+  cx: number;
+  cz: number;
+  dist: number;
+  spacing: number;
+}
+
+interface BlockRecord {
+  key: string;
+  cx: number;
+  cz: number;
+  batches: VegetationBatch[];
+}
+
+export interface VegetationStats {
+  blocks: number;
+  pending: number;
+  batches: number;
+  queued: boolean;
+}
+
+export interface VegetationSystem {
+  geometries: THREE.BufferGeometry[];
+  materials: THREE.Material[];
+  update(position: THREE.Vector3, budgetMs?: number, streamCenter?: THREE.Vector3): void;
+  flush(position?: THREE.Vector3): void;
+  dispose(): void;
+  stats(): VegetationStats;
+}
+
 interface VegetationBatch {
   mesh: THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>;
   plants: Plant[];
   matrices: Float32Array;
   colors: Float32Array;
+  drawnIndices: Uint16Array;
+  atlasColumns?: Float32Array;
   x: number;
   z: number;
   radius: number;
@@ -285,6 +331,7 @@ function lodMaterial(atlas: THREE.Texture, kind: 'near' | 'far' | 'understory', 
     shader.vertexShader = shader.vertexShader
       .replace('#include <fog_vertex>', coastalMist)
       .replace('#include <common>', `#include <common>
+        ${kind === 'far' ? 'attribute float foliageAtlasColumn;' : ''}
         uniform vec2 foliageLodRange;
         uniform vec2 foliageFadeRange;
         varying float nearWeight;
@@ -292,6 +339,7 @@ function lodMaterial(atlas: THREE.Texture, kind: 'near' | 'far' | 'understory', 
       .replace('#include <project_vertex>', `
         vec3 plantPosition = (modelMatrix * instanceMatrix[3]).xyz;
         ${kind === 'far' ? `
+          vMapUv.x += foliageAtlasColumn * .25;
           vec2 toEye = normalize(cameraPosition.xz - plantPosition.xz + vec2(.0001));
           vec3 right = vec3(toEye.y, 0.0, -toEye.x);
           vec3 worldVertex = plantPosition + right * position.x * length(instanceMatrix[0].xyz)
@@ -324,13 +372,12 @@ function lodMaterial(atlas: THREE.Texture, kind: 'near' | 'far' | 'understory', 
   return material;
 }
 
-export function createVegetation(group: THREE.Group, route: Route, quality: Quality, ground: ReturnType<typeof plantingSurface>) {
-  const batches: VegetationBatch[] = [];
+export function createVegetation(group: THREE.Group, route: Route, quality: Quality, ground: PlantingSurface): VegetationSystem {
   const near: Record<Species, THREE.BufferGeometry> = {
     broad: broadleaf('broad'), tall: broadleaf('tall'), shrub: broadleaf('shrub'),
     palm: palmGeometry(), banana: bananaGeometry(), fern: fernGeometry(), grass: grassGeometry(),
   };
-  const far = { broad: treeImpostor('broad'), tall: treeImpostor('tall'), shrub: treeImpostor('shrub') };
+  const far = treeImpostor();
   const atlas = foliageAtlas();
   const nearDistance = quality === 'low' ? 51 : quality === 'medium' ? 78 : 108;
   const maxDistance = quality === 'low' ? 690 : quality === 'medium' ? 850 : 1060;
@@ -338,193 +385,303 @@ export function createVegetation(group: THREE.Group, route: Route, quality: Qual
   const nearMaterial = lodMaterial(atlas, 'near', nearDistance, maxDistance);
   const farMaterial = lodMaterial(atlas, 'far', nearDistance, maxDistance);
   const understoryMaterial = lodMaterial(atlas, 'understory', nearDistance, groundDistance);
-
-  const bins = new Map<string, PlantList>();
-  const random = seededRandom(1129);
-  const dummy = new THREE.Object3D();
-  const color = new THREE.Color();
   const forestRadius = quality === 'low' ? 560 : quality === 'medium' ? 700 : 910;
-  const blockFor = (x: number, z: number) => Math.floor(x / BLOCK) * BLOCK + ',' + Math.floor(z / BLOCK) * BLOCK;
-  function addPlant(kind: Species, x: number, y: number, z: number, scale: number, variation = random) {
-    const tree = kind === 'broad' || kind === 'tall' || kind === 'palm';
-    const sink = tree ? .23 : kind === 'grass' || kind === 'fern' ? .035 : .12;
-    y = ground.height(x, z, y + sink) - sink;
-    if (tree || kind === 'shrub' || kind === 'banana') {
-      ground.shade(x, z, (tree ? 4 : 2.5) * scale, tree ? .53 : .36);
-      if (tree) {
-        const projection = 6.5 * scale / sunlight.y;
-        ground.shade(x + sunlight.x * projection, z - sunlight.z * projection, 6 * scale, .35);
-      }
-    }
-    const key = blockFor(x, z);
-    let bin = bins.get(key);
-    if (!bin) {
-      bin = emptyPlants();
-      bins.set(key, bin);
-    }
-    bin[kind].push({ x, y, z, scale, stretch: .85 + variation() * .31, rotation: variation() * 6.283185, tint: variation() });
-  }
+  const streamRadius = maxDistance + 96;
+  const retainRadius = maxDistance + 280;
 
-  // Dense, irregular understory runs along the road between drainage clearance
-  // and the forest. Cluster masks open small sandy or rocky verge gaps.
-  for (let d = 5; d < route.length - 5; d += 1.55) {
-    for (const side of [-1, 1]) {
-      const s = d + random() * 1.75;
-      const edge = side > 0 ? route.rightEdge(s) : 4;
-      const roadNoise = noise(d / 16, side + 4) * .63 + noise(d / 5, side + 13) * .37;
-      const entries = roadNoise > .48 ? 7 : 4;
-      for (let i = 0; i < entries; i++) {
-        const spread = i < 3 ? 2.8 + random() * 1.45 : 4.2 + random() * 9.5;
-        const p = route.at(s + random() * 1.55, side * (edge + spread));
-        const location = route.nearest(p.x, p.z);
-        const baseEdge = location.offset > 0 ? route.rightEdge(location.distance) : 4;
-        const roadDistance = Math.hypot(p.x - location.point.x, p.z - location.point.z);
-        if (roadDistance < baseEdge + 2.75 || p.x > route.coastX(p.z) - 1.5) continue;
-        const y = route.terrainHeight(p.x, p.z);
-        if (y < 1.5) continue;
-        const slope = Math.hypot(
-          route.terrainHeight(p.x + 1, p.z) - route.terrainHeight(p.x - 1, p.z),
-          route.terrainHeight(p.x, p.z + 1) - route.terrainHeight(p.x, p.z - 1)) / 2;
-        const exposed = terrainRockExposure(p.x, p.z, slope, roadDistance, location.offset);
-        if (random() < exposed * .48 || slope > 2.3) continue;
-        const choice = random();
-        let kind: Species = choice > .51 ? 'grass' : choice > .24 ? 'fern' : 'shrub';
-        if (spread > 5.8 && roadNoise > .55 && choice < .12) kind = 'banana';
-        if (spread < 3.8) kind = choice < .15 ? 'fern' : 'grass';
-        const scale = kind === 'grass' ? .60 + random() * .83 : kind === 'fern' ? .62 + random() * .57 :
-          kind === 'banana' ? .52 + random() * .54 : .53 + random() * .52;
-        const sink = kind === 'grass' || kind === 'fern' ? .045 + Math.min(slope, 1.5) * .06 : .12 + Math.min(slope, 1.5) * .12;
-        addPlant(kind, p.x, y - sink, p.z, scale);
+  const stations: { d: number; index: number }[] = [];
+  for (let d = 5; d < route.length - 5; d += 1.55) stations.push({ d, index: stations.length });
+  const stationBlocks = new Map<string, number[]>();
+  for (const station of stations) {
+    const p = route.at(station.d, 0);
+    const bx0 = Math.floor((p.x - 28) / BLOCK), bx1 = Math.floor((p.x + 28) / BLOCK);
+    const bz0 = Math.floor((p.z - 28) / BLOCK), bz1 = Math.floor((p.z + 28) / BLOCK);
+    for (let bz = bz0; bz <= bz1; bz++) {
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const key = bx + ',' + bz;
+        const list = stationBlocks.get(key);
+        if (list) list.push(station.index);
+        else stationBlocks.set(key, [station.index]);
       }
     }
   }
 
-  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  for (let d = 0; d <= route.length; d += 30) {
-    const p = route.sample(d);
-    minX = Math.min(minX, p.x);
-    maxX = Math.max(maxX, p.x);
-    minZ = Math.min(minZ, p.z);
-    maxZ = Math.max(maxZ, p.z);
-  }
-  for (let z0 = Math.floor((minZ - forestRadius) / BLOCK) * BLOCK; z0 < maxZ + forestRadius; z0 += BLOCK) {
-    for (let x0 = Math.floor((minX - forestRadius) / BLOCK) * BLOCK; x0 < maxX + forestRadius; x0 += BLOCK) {
-      const centerX = x0 + BLOCK / 2, centerZ = z0 + BLOCK / 2;
-      const nearest = route.nearest(centerX, centerZ);
-      const blockDistance = Math.hypot(centerX - nearest.point.x, centerZ - nearest.point.z);
-      if (blockDistance > forestRadius + BLOCK || x0 > Math.max(route.coastX(z0), route.coastX(z0 + BLOCK)) + 10) continue;
-      // Hash the tile coordinate so switching presets preserves nearby tree
-      // positions, orientations and size even when forest coverage expands.
-      const scatter = seededRandom(Math.imul(x0 / BLOCK, 73856093) ^ Math.imul(z0 / BLOCK, 19349663) ^ 718);
-      const spacing = blockDistance < 130 ? 6.4 : blockDistance < 300 ? 7.8 : 10.6;
-      const count = Math.ceil(BLOCK / spacing);
-      for (let row = 0; row < count; row++) {
-        for (let col = 0; col < count; col++) {
-          const x = x0 + (col + scatter()) * BLOCK / count;
-          const z = z0 + (row + scatter()) * BLOCK / count;
-          if (x > route.coastX(z) - 2) continue;
-          const p = route.nearest(x, z);
-          const dist = Math.hypot(x - p.point.x, z - p.point.z);
-          const roadEdge = p.offset > 0 ? route.rightEdge(p.distance) : 4;
-          if (dist < roadEdge + 8.0 || dist > forestRadius) continue;
-          const y = route.terrainHeight(x, z);
-          if (y < 2) continue;
-          const gx = (route.terrainHeight(x + 2.5, z) - route.terrainHeight(x - 2.5, z)) / 5;
-          const gz = (route.terrainHeight(x, z + 2.5) - route.terrainHeight(x, z - 2.5)) / 5;
-          const slope = Math.hypot(gx, gz);
-          const exposure = terrainRockExposure(x, z, slope, dist, p.offset);
-          if (dist < 35 ? exposure > .74 || slope > 2.0 : slope > 3.6) continue;
-          const canopy = noise(x / 37 + 11, z / 37);
-          const grove = noise(x / 94, z / 94 + 9);
-          const seaSide = x > p.point.x + 3;
-          const openVista = p.distance < 510 || (p.distance > 1200 && p.distance < 2070) || p.distance > 2560;
-          const density = (seaSide && openVista ? .65 : 1.04) *
-            (.72 + canopy * .26 + grove * .18) * (1 - exposure * .70);
-          if (scatter() > density) continue;
-          const pick = scatter();
-          let kind: Species = pick < .59 ? 'broad' : pick < .88 ? 'tall' : 'shrub';
-          if (y < 37 && seaSide && pick > .93) kind = 'palm';
-          if (dist < 45 && pick > .89 && !seaSide) kind = 'banana';
-          if (seaSide && openVista && dist < 38 && kind !== 'palm') kind = pick < .77 ? 'shrub' : 'banana';
-          if (dist < 42 && slope > 1.25 && exposure > .36) kind = 'shrub';
-          let scale = .71 + scatter() * .64 + grove * .27;
-          if (dist > 110) scale *= 1.19;
-          if (dist > 250) scale *= 1.20;
-          if (seaSide && openVista && dist < 45) scale *= .83;
-          const sizeable = kind === 'broad' || kind === 'tall' || kind === 'palm';
-          if (sizeable && dist < roadEdge + 6.5 + scale * 1.4) continue;
-          // Coarse distant terrain is interpolated, so bury the trunk farther
-          // into the hillside where its mesh has a coarser sample interval.
-          const sink = .25 + Math.min(slope, 1.5) * .26 + THREE.MathUtils.smoothstep(dist, 90, 330) * 2.65;
-          addPlant(kind, x, y - sink, z, scale, scatter);
-          if (sizeable && dist < 120 && slope < 1.6) {
-            for (let j = 0; j < 3; j++) {
-              const a = scatter() * Math.PI * 2;
-              const r = 1.6 + scatter() * 3.3;
-              const px = x + Math.cos(a) * r, pz = z + Math.sin(a) * r;
-              const closest = route.nearest(px, pz);
-              const gap = Math.hypot(px - closest.point.x, pz - closest.point.z);
-              if (gap < (closest.offset > 0 ? route.rightEdge(closest.distance) : 4) + 4.3
-                || px > route.coastX(pz) - 2) continue;
-              const ground = route.terrainHeight(px, pz);
-              if (ground < 2) continue;
-              const under = scatter() < .53 ? 'shrub' : scatter() < .68 ? 'fern' : 'grass';
-              addPlant(under, px, ground - .14, pz, .63 + scatter() * .72, scatter);
-            }
-          }
-        }
-      }
+  const blockCache = new Map<string, BlockInfo | null>();
+  function blockBase(bx: number, bz: number): BlockInfo | null {
+    const key = bx + ',' + bz;
+    const cached = blockCache.get(key);
+    if (cached !== undefined) return cached;
+    const x0 = bx * BLOCK, z0 = bz * BLOCK, cx = x0 + BLOCK / 2, cz = z0 + BLOCK / 2;
+    const nearest = route.nearest(cx, cz);
+    const dist = Math.hypot(cx - nearest.point.x, cz - nearest.point.z);
+    if (dist > forestRadius + BLOCK) {
+      blockCache.set(key, null);
+      return null;
     }
+    const hasLand = route.isLand(cx, cz) || route.isLand(x0, z0) || route.isLand(x0 + BLOCK, z0)
+      || route.isLand(x0, z0 + BLOCK) || route.isLand(x0 + BLOCK, z0 + BLOCK);
+    if (!hasLand && dist > 170) {
+      blockCache.set(key, null);
+      return null;
+    }
+    const info: BlockInfo = {
+      key, bx, bz, x0, z0, cx, cz, dist,
+      spacing: dist < 130 ? 6.4 : dist < 300 ? 7.8 : 10.6,
+    };
+    blockCache.set(key, info);
+    return info;
   }
 
-  function makeBatch(kind: Species, plants: Plant[], x: number, z: number, geometry: THREE.BufferGeometry, material: THREE.MeshLambertMaterial, nearOnly: boolean, farOnly: boolean) {
+  const activeBlocks = new Map<string, BlockRecord>();
+  const pending = new Map<string, { info: BlockInfo; dist: number }>();
+  let activeJob: { info: BlockInfo; generator: Generator<void, BlockRecord, void> } | null = null;
+  const center = new THREE.Vector3(0, 0, 0);
+  let centerValid = false;
+  let pendingCenterX = Infinity, pendingCenterZ = Infinity, pendingDirty = true;
+  let lastCullX = Infinity, lastCullZ = Infinity;
+  let cullQueue: Iterator<BlockRecord> | null = null;
+
+  const batchDummy = new THREE.Object3D();
+  const batchColor = new THREE.Color();
+
+  function plantY(x: number, z: number) {
+    return ground.hasTile(x, z) ? ground.height(x, z, 0) : route.terrainHeight(x, z);
+  }
+
+  function makeBatch(info: BlockInfo, record: BlockRecord, kind: Species | 'canopy', plants: Plant[],
+    geometry: THREE.BufferGeometry, material: THREE.MeshLambertMaterial, nearOnly: boolean, farOnly: boolean) {
+    const atlasColumns = farOnly ? new Float32Array(plants.length) : undefined;
+    if (atlasColumns) {
+      geometry = geometry.clone();
+      geometry.setAttribute('foliageAtlasColumn',
+        new THREE.InstancedBufferAttribute(atlasColumns, 1).setUsage(THREE.DynamicDrawUsage));
+    }
     const mesh = new THREE.InstancedMesh(geometry, material, plants.length);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     for (let i = 0; i < plants.length; i++) {
       const plant = plants[i];
-      dummy.position.set(plant.x - x, plant.y, plant.z - z);
-      dummy.scale.set(plant.scale, plant.scale * plant.stretch, plant.scale * (.91 + plant.tint * .19));
-      dummy.rotation.set(0, plant.rotation, 0);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(i, dummy.matrix);
+      batchDummy.position.set(plant.x - info.cx, plant.y, plant.z - info.cz);
+      batchDummy.scale.set(plant.scale, plant.scale * plant.stretch, plant.scale * (.91 + plant.tint * .19));
+      if (atlasColumns) {
+        const { height, spread } = dimensions[plant.kind as keyof typeof dimensions];
+        batchDummy.scale.x *= spread * 2.22;
+        batchDummy.scale.y *= height * 1.08;
+        atlasColumns[i] = plant.kind === 'broad' ? 0 : plant.kind === 'tall' ? 1 : 2;
+      }
+      batchDummy.rotation.set(0, plant.rotation, 0);
+      batchDummy.updateMatrix();
+      mesh.setMatrixAt(i, batchDummy.matrix);
       const sun = .63 + plant.tint * .39 + .22 * noise(plant.x / 26, plant.z / 21);
-      color.setRGB(sun * (.59 + .21 * plant.tint), sun * .96, sun * (1.10 - .18 * plant.tint));
-      mesh.setColorAt(i, color);
+      batchColor.setRGB(sun * (.59 + .21 * plant.tint), sun * .96, sun * (1.10 - .18 * plant.tint));
+      mesh.setColorAt(i, batchColor);
     }
-    mesh.position.set(x, 0, z);
+    mesh.position.set(info.cx, 0, info.cz);
+    mesh.updateMatrix();
+    mesh.matrixAutoUpdate = false;
     mesh.name = kind + (nearOnly ? '-detail' : farOnly ? '-impostors' : '');
     mesh.instanceMatrix.needsUpdate = true;
-    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.instanceColor!.setUsage(THREE.DynamicDrawUsage);
+    mesh.instanceColor!.needsUpdate = true;
     mesh.computeBoundingSphere();
     mesh.receiveShadow = quality === 'high' && !farOnly;
     mesh.castShadow = false;
     group.add(mesh);
-    // The source arrays are immutable. Cull individual plants from the submitted
-    // stream as well as chunk bounds, keeping enough padding for camera motion.
-    batches.push({ mesh, plants, matrices: (mesh.instanceMatrix.array as Float32Array).slice(),
-      colors: (mesh.instanceColor!.array as Float32Array).slice(), x, z, radius: BLOCK * Math.SQRT1_2 + 25,
-      nearOnly, farOnly, shadow: kind === 'broad' || kind === 'tall' || kind === 'palm' });
+    record.batches.push({
+      mesh, plants,
+      matrices: (mesh.instanceMatrix.array as Float32Array).slice(),
+      colors: (mesh.instanceColor!.array as Float32Array).slice(),
+      drawnIndices: Uint16Array.from(plants, (_, index) => index),
+      atlasColumns: atlasColumns?.slice(),
+      x: info.cx, z: info.cz, radius: BLOCK * Math.SQRT1_2 + 25,
+      nearOnly, farOnly, shadow: kind === 'broad' || kind === 'tall' || kind === 'palm',
+    });
   }
 
-  for (const [key, plantsBySpecies] of bins) {
-    const [x, z] = key.split(',').map(Number).map(value => value + BLOCK / 2);
+  function makeBlockRecord(info: BlockInfo, plantsBySpecies: PlantList): BlockRecord {
+    const record: BlockRecord = { key: info.key, cx: info.cx, cz: info.cz, batches: [] };
     for (const kind of speciesList) {
       const plants = plantsBySpecies[kind];
       if (!plants.length) continue;
       if (kind === 'broad' || kind === 'tall' || kind === 'shrub') {
-        makeBatch(kind, plants, x, z, near[kind], nearMaterial, true, false);
-        makeBatch(kind, plants, x, z, far[kind], farMaterial, false, true);
+        makeBatch(info, record, kind, plants, near[kind], nearMaterial, true, false);
       } else {
-        makeBatch(kind, plants, x, z, near[kind], understoryMaterial, false, false);
+        makeBatch(info, record, kind, plants, near[kind], understoryMaterial, false, false);
       }
     }
+    const canopy = plantsBySpecies.broad.concat(plantsBySpecies.tall, plantsBySpecies.shrub);
+    if (canopy.length) makeBatch(info, record, 'canopy', canopy, far, farMaterial, false, true);
+    return record;
   }
 
-  return {
-    geometries: [...Object.values(near), ...Object.values(far)],
-    materials: [nearMaterial, farMaterial, understoryMaterial],
-    update(position: THREE.Vector3) {
-      for (const batch of batches) {
+  function* buildBlock(info: BlockInfo): Generator<void, BlockRecord, void> {
+    const plantsBySpecies = emptyPlants();
+    const addPlant = (kind: Species, x: number, y: number, z: number, scale: number, variation: () => number) => {
+      if (Math.floor(x / BLOCK) * BLOCK !== info.x0 || Math.floor(z / BLOCK) * BLOCK !== info.z0) return;
+      const tree = kind === 'broad' || kind === 'tall' || kind === 'palm';
+      // Leave the Hải Vân Quan terrace visible within its actual cut.
+      if ((tree || kind === 'shrub' || kind === 'banana') && x >= 17 && x <= 49 && z >= 7081 && z <= 7110) return;
+      const sink = tree ? .23 : kind === 'grass' || kind === 'fern' ? .035 : .12;
+      y = ground.height(x, z, y + sink) - sink;
+      if (tree || kind === 'shrub' || kind === 'banana') {
+        ground.shade(x, z, (tree ? 4 : 2.5) * scale, tree ? .53 : .36);
+        if (tree) {
+          const projection = 6.5 * scale / sunlight.y;
+          ground.shade(x + sunlight.x * projection, z - sunlight.z * projection, 6 * scale, .35);
+        }
+      }
+      plantsBySpecies[kind].push({
+        kind, x, y, z, scale, stretch: .85 + variation() * .31,
+        rotation: variation() * 6.283185, tint: variation(),
+      });
+    };
+
+    // Roadside understory, generated per station from a fixed per-station
+    // seed; every plant belongs to exactly one 128 m block.
+    const stationList = stationBlocks.get(info.key) ?? [];
+    for (let si = 0; si < stationList.length; si++) {
+      const station = stations[stationList[si]];
+      for (const side of [-1, 1] as const) {
+        const sideBit = side > 0 ? 1 : 0;
+        const sideRng = seededRandom(Math.imul(station.index + 1, 2654435761)
+          ^ Math.imul(sideBit + 1, 2246822519) ^ 1129);
+        const s = station.d + sideRng() * 1.75;
+        const edge = side > 0 ? route.rightEdge(s) : 4;
+        const roadNoise = noise(station.d / 16, side + 4) * .63 + noise(station.d / 5, side + 13) * .37;
+        const entries = roadNoise > .48 ? 7 : 4;
+        for (let i = 0; i < entries; i++) {
+          const er = seededRandom(Math.imul(station.index * 14 + sideBit * 7 + i + 1, 668265263) ^ 1129);
+          const spread = i < 3 ? 2.8 + er() * 1.45 : 4.2 + er() * 9.5;
+          const p = route.at(s + er() * 1.55, side * (edge + spread));
+          if (Math.floor(p.x / BLOCK) * BLOCK !== info.x0 || Math.floor(p.z / BLOCK) * BLOCK !== info.z0) continue;
+          const location = route.nearest(p.x, p.z);
+          const baseEdge = location.offset > 0 ? route.rightEdge(location.distance) : 4;
+          const roadDistance = Math.hypot(p.x - location.point.x, p.z - location.point.z);
+          if (roadDistance < baseEdge + 2.75 || !route.isLand(p.x, p.z)) continue;
+          const tileReady = ground.hasTile(p.x, p.z);
+          const y = tileReady ? ground.height(p.x, p.z, 0) : route.terrainHeight(p.x, p.z);
+          if (y < 1.5) continue;
+          let slope: number;
+          if (tileReady) {
+            slope = Math.hypot(
+              ground.height(p.x + 1, p.z, y) - ground.height(p.x - 1, p.z, y),
+              ground.height(p.x, p.z + 1, y) - ground.height(p.x, p.z - 1, y)) / 2;
+          } else if (roadDistance < 50) {
+            slope = Math.hypot(
+              route.terrainHeight(p.x + 1, p.z) - route.terrainHeight(p.x - 1, p.z),
+              route.terrainHeight(p.x, p.z + 1) - route.terrainHeight(p.x, p.z - 1)) / 2;
+          } else {
+            slope = 0.6;
+          }
+          const exposed = terrainRockExposure(p.x, p.z, slope, roadDistance, location.offset);
+          if (er() < exposed * .48 || slope > 2.3) continue;
+          const choice = er();
+          let kind: Species = choice > .51 ? 'grass' : choice > .24 ? 'fern' : 'shrub';
+          if (spread > 5.8 && roadNoise > .55 && choice < .12) kind = 'banana';
+          if (spread < 3.8) kind = choice < .15 ? 'fern' : 'grass';
+          const scale = kind === 'grass' ? .60 + er() * .83 : kind === 'fern' ? .62 + er() * .57
+            : kind === 'banana' ? .52 + er() * .54 : .53 + er() * .52;
+          const sink = kind === 'grass' || kind === 'fern' ? .045 + Math.min(slope, 1.5) * .06 : .12 + Math.min(slope, 1.5) * .12;
+          addPlant(kind, p.x, y - sink, p.z, scale, er);
+        }
+        yield;
+      }
+    }
+
+    // Forest, shrubs and palms inside this block, deterministic from the
+    // block coordinate alone (independent of load order and preset).
+    const scatter = seededRandom(Math.imul(info.bx, 73856093) ^ Math.imul(info.bz, 19349663) ^ 718);
+    const count = Math.ceil(BLOCK / info.spacing);
+    let processed = 0;
+    for (let row = 0; row < count; row++) {
+      for (let col = 0; col < count; col++) {
+        const x = info.x0 + (col + scatter()) * BLOCK / count;
+        const z = info.z0 + (row + scatter()) * BLOCK / count;
+        if (++processed % 12 === 0) yield;
+        if (!route.isLand(x, z)) continue;
+        const p = route.nearest(x, z);
+        const dist = Math.hypot(x - p.point.x, z - p.point.z);
+        const roadEdge = p.offset > 0 ? route.rightEdge(p.distance) : 4;
+        if (dist < roadEdge + 8.0 || dist > forestRadius) continue;
+        const tileReady = ground.hasTile(x, z);
+        const y = tileReady ? ground.height(x, z, 0) : route.terrainHeight(x, z);
+        if (y < 2) continue;
+        let gx: number, gz: number;
+        if (tileReady) {
+          gx = (ground.height(x + 2.5, z, y) - ground.height(x - 2.5, z, y)) / 5;
+          gz = (ground.height(x, z + 2.5, y) - ground.height(x, z - 2.5, y)) / 5;
+        } else if (dist < 75) {
+          gx = (route.terrainHeight(x + 2.5, z) - route.terrainHeight(x - 2.5, z)) / 5;
+          gz = (route.terrainHeight(x, z + 2.5) - route.terrainHeight(x, z - 2.5)) / 5;
+        } else {
+          gx = 0.16 * Math.sin(x / 31 + z / 23);
+          gz = 0.16 * Math.cos(z / 29 - x / 19);
+        }
+        const slope = Math.hypot(gx, gz);
+        const exposure = terrainRockExposure(x, z, slope, dist, p.offset);
+        if (dist < 35 ? exposure > .74 || slope > 2.0 : slope > 3.6) continue;
+        const canopy = noise(x / 37 + 11, z / 37);
+        const grove = noise(x / 94, z / 94 + 9);
+        const seaSide = p.distance > 16800
+          ? isCoastalViewSide(p.distance, p.offset)
+          : x > p.point.x + 3;
+        const vista = p.distance < 3360 ? Number(isOpenVista(p.distance)) : openVistaStrength(p.distance);
+        const openVista = vista > .5;
+        const summit = p.distance > 9650 && p.distance < 10550;
+        const density = (1.04 - (seaSide ? .39 * vista : 0) - (summit ? .15 * vista : 0))
+          * (.72 + canopy * .26 + grove * .18) * (1 - exposure * .70);
+        if (scatter() > density) continue;
+        const pick = scatter();
+        let kind: Species = pick < .59 ? 'broad' : pick < .88 ? 'tall' : 'shrub';
+        if (y < 37 && seaSide && pick > (p.distance > 18800 ? .88 : .93)) kind = 'palm';
+        if (dist < 45 && pick > .89 && !seaSide) kind = 'banana';
+        if (seaSide && openVista && dist < 38 && kind !== 'palm') kind = pick < .77 ? 'shrub' : 'banana';
+        if (summit && openVista && dist < 45 && pick > .45) kind = 'shrub';
+        if (dist < 42 && slope > 1.25 && exposure > .36) kind = 'shrub';
+        let scale = .71 + scatter() * .64 + grove * .27;
+        if (dist > 110) scale *= 1.19;
+        if (dist > 250) scale *= 1.20;
+        if (seaSide && openVista && dist < 45) scale *= .83;
+        const sizeable = kind === 'broad' || kind === 'tall' || kind === 'palm';
+        if (sizeable && dist < roadEdge + 6.5 + scale * 1.4) continue;
+        const sink = .25 + Math.min(slope, 1.5) * .26
+          + THREE.MathUtils.smoothstep(dist, 90, 330) * 2.65 + (dist > 400 ? 0.9 : 0);
+        addPlant(kind, x, y - sink, z, scale, scatter);
+        if (sizeable && dist < 120 && slope < 1.6) {
+          for (let j = 0; j < 3; j++) {
+            const a = scatter() * Math.PI * 2;
+            const r = 1.6 + scatter() * 3.3;
+            const px = x + Math.cos(a) * r, pz = z + Math.sin(a) * r;
+            const closest = route.nearest(px, pz);
+            const gap = Math.hypot(px - closest.point.x, pz - closest.point.z);
+            if (gap < (closest.offset > 0 ? route.rightEdge(closest.distance) : 4) + 4.3
+              || !route.isLand(px, pz)) continue;
+            const childGround = plantY(px, pz);
+            if (childGround < 2) continue;
+            const under = scatter() < .53 ? 'shrub' : scatter() < .68 ? 'fern' : 'grass';
+            addPlant(under, px, childGround - .14, pz, .63 + scatter() * .72, scatter);
+          }
+        }
+      }
+    }
+    yield;
+    return makeBlockRecord(info, plantsBySpecies);
+  }
+
+  const viewSideByStation = new Map<number, number>();
+  function isCoastalViewSide(distance: number, offset: number) {
+    const station = Math.round(distance / 32) * 32;
+    let side = viewSideByStation.get(station);
+    if (side === undefined) {
+      const left = route.at(station, -75);
+      const right = route.at(station, 75);
+      side = route.shoreDistance(left.x, left.z) < route.shoreDistance(right.x, right.z) ? -1 : 1;
+      viewSideByStation.set(station, side);
+    }
+    return offset * side > 3;
+  }
+
+  function cullRecord(record: BlockRecord, position: THREE.Vector3) {
+    for (const batch of record.batches) {
         const distance = Math.hypot(position.x - batch.x, position.z - batch.z);
         const nearest = distance - batch.radius;
         const farthest = distance + batch.radius;
@@ -533,37 +690,211 @@ export function createVegetation(group: THREE.Group, route: Route, quality: Qual
           : batch.farOnly
             ? nearest < maxDistance + 12 && farthest > nearDistance - 30
             : nearest < groundDistance + 12;
-        // Only nearby detailed broadleaf/palm trees cast real-time shadows.
-        // This removes distant cutout trees from shadow maps in all presets.
         batch.mesh.castShadow = quality === 'high' && batch.shadow && !batch.farOnly && nearest < 30;
         if (!batch.mesh.visible) continue;
         const limit = batch.nearOnly ? nearDistance + 13 + 21 : batch.farOnly ? maxDistance + 21 : groundDistance + 21;
         const minimum = batch.farOnly ? Math.max(0, nearDistance - 13 - 21) : 0;
-        // A wholly included bin already contains every original transform.
-        // Reuse its GPU buffers until an edge of the distance band reaches it.
         if (nearest >= minimum && farthest <= limit && batch.mesh.count === batch.plants.length) continue;
-        const matrices = batch.mesh.instanceMatrix.array as Float32Array;
-        const colors = batch.mesh.instanceColor!.array as Float32Array;
-        let count = 0;
-        for (let i = 0; i < batch.plants.length; i++) {
-          const plant = batch.plants[i];
-          const squared = (plant.x - position.x) ** 2 + (plant.z - position.z) ** 2;
-          if (squared > limit * limit || squared < minimum * minimum) continue;
+      const matrices = batch.mesh.instanceMatrix.array as Float32Array;
+      const colors = batch.mesh.instanceColor!.array as Float32Array;
+      const atlas = batch.atlasColumns
+        ? batch.mesh.geometry.getAttribute('foliageAtlasColumn') as THREE.InstancedBufferAttribute
+        : null;
+      const limitSquared = limit * limit;
+      const minimumSquared = minimum * minimum;
+      let changed = false;
+      let count = 0;
+      for (let i = 0; i < batch.plants.length; i++) {
+        const plant = batch.plants[i];
+        const squared = (plant.x - position.x) ** 2 + (plant.z - position.z) ** 2;
+        if (squared > limitSquared || squared < minimumSquared) continue;
+        if (batch.drawnIndices[count] !== i) {
+          batch.drawnIndices[count] = i;
           for (let j = 0; j < 16; ++j) matrices[count * 16 + j] = batch.matrices[i * 16 + j];
           for (let j = 0; j < 3; ++j) colors[count * 3 + j] = batch.colors[i * 3 + j];
-          count++;
+          if (atlas) atlas.setX(count, batch.atlasColumns![i]);
+          changed = true;
         }
-        batch.mesh.count = count;
-        batch.mesh.visible = count > 0;
-        if (count > 0) {
-          batch.mesh.instanceMatrix.clearUpdateRanges();
-          batch.mesh.instanceMatrix.addUpdateRange(0, count * 16);
-          batch.mesh.instanceMatrix.needsUpdate = true;
-          batch.mesh.instanceColor!.clearUpdateRanges();
-          batch.mesh.instanceColor!.addUpdateRange(0, count * 3);
-          batch.mesh.instanceColor!.needsUpdate = true;
+        count++;
+      }
+      batch.mesh.count = count;
+      batch.mesh.visible = count > 0;
+      if (changed && count > 0) {
+        const attributes = [batch.mesh.instanceMatrix, batch.mesh.instanceColor!];
+        if (atlas) attributes.push(atlas);
+        for (const attribute of attributes) {
+          const length = count * attribute.itemSize;
+          const range = attribute.updateRanges[0];
+          if (range) range.count = Math.max(range.count, length);
+          else attribute.addUpdateRange(0, length);
+          attribute.needsUpdate = true;
         }
       }
+    }
+  }
+
+  function cullBatches(position: THREE.Vector3) {
+    for (const record of activeBlocks.values()) cullRecord(record, position);
+  }
+
+  function removeBlock(key: string) {
+    const record = activeBlocks.get(key);
+    if (!record) return;
+    for (const batch of record.batches) {
+      group.remove(batch.mesh);
+      batch.mesh.dispose();
+      if (batch.farOnly) batch.mesh.geometry.dispose();
+    }
+    activeBlocks.delete(key);
+  }
+
+  function gatherWanted() {
+    if (!pendingDirty && Math.hypot(center.x - pendingCenterX, center.z - pendingCenterZ) < 8) return false;
+    pendingDirty = false;
+    pendingCenterX = center.x;
+    pendingCenterZ = center.z;
+    pending.clear();
+    const bx0 = Math.floor((center.x - streamRadius) / BLOCK), bx1 = Math.floor((center.x + streamRadius) / BLOCK);
+    const bz0 = Math.floor((center.z - streamRadius) / BLOCK), bz1 = Math.floor((center.z + streamRadius) / BLOCK);
+    for (let bz = bz0; bz <= bz1; bz++) {
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const info = blockBase(bx, bz);
+        if (!info || activeBlocks.has(info.key) || activeJob?.info.key === info.key) continue;
+        const dist = Math.hypot(info.cx - center.x, info.cz - center.z);
+        if (dist > streamRadius) continue;
+        pending.set(info.key, { info, dist });
+      }
+    }
+    return true;
+  }
+
+  function pickNearest() {
+    let best: { info: BlockInfo; dist: number } | null = null;
+    let bestKey = '';
+    for (const [key, item] of pending) {
+      if (!best || item.dist < best.dist) { best = item; bestKey = key; }
+    }
+    if (!best) return null;
+    pending.delete(bestKey);
+    return best.info;
+  }
+
+  function advanceJob(deadline: number, position: THREE.Vector3) {
+    while (performance.now() < deadline) {
+      if (!activeJob) {
+        const info = pickNearest();
+        if (!info) return false;
+        activeJob = { info, generator: buildBlock(info) };
+      }
+      const step = activeJob.generator.next();
+      if (step.done) {
+        const record = step.value;
+        const dist = Math.hypot(record.cx - center.x, record.cz - center.z);
+        if (dist <= retainRadius && activeBlocks.has(record.key) === false) {
+          activeBlocks.set(record.key, record);
+          cullRecord(record, position);
+        } else {
+          for (const batch of record.batches) {
+            group.remove(batch.mesh);
+            batch.mesh.dispose();
+            if (batch.farOnly) batch.mesh.geometry.dispose();
+          }
+        }
+        activeJob = null;
+        // Publishing a block may upload several instance buffers on the
+        // next render. Keep those uploads separate from the CPU budget.
+        return true;
+      }
+    }
+    return true;
+  }
+
+  function completeAll() {
+    pendingDirty = true;
+    gatherWanted();
+    while (true) {
+      if (!activeJob) {
+        const info = pickNearest();
+        if (!info) break;
+        activeJob = { info, generator: buildBlock(info) };
+      }
+      let step = activeJob.generator.next();
+      while (!step.done) step = activeJob.generator.next();
+      const record = step.value;
+      activeBlocks.set(record.key, record);
+      activeJob = null;
+    }
+  }
+
+  function setCenter(position?: THREE.Vector3) {
+    if (!position) return;
+    const jump = centerValid ? Math.hypot(position.x - center.x, position.z - center.z) : Infinity;
+    center.copy(position);
+    centerValid = true;
+    if (jump > 8) {
+      pendingDirty = true;
+      if (jump > 100) {
+        activeJob = null;
+        cullQueue = null;
+        lastCullX = Infinity;
+        pending.clear();
+        for (const [key, record] of activeBlocks) {
+          if (Math.hypot(record.cx - center.x, record.cz - center.z) > retainRadius) removeBlock(key);
+        }
+      }
+    }
+  }
+
+  return {
+    geometries: [...Object.values(near), far],
+    materials: [nearMaterial, farMaterial, understoryMaterial],
+    update(position, budgetMs = 4, streamCenter = position) {
+      const start = performance.now();
+      setCenter(streamCenter);
+      if (gatherWanted()) {
+        for (const [key, record] of activeBlocks) {
+          if (Math.hypot(record.cx - center.x, record.cz - center.z) > retainRadius) removeBlock(key);
+        }
+      }
+      if (!cullQueue && Math.hypot(position.x - lastCullX, position.z - lastCullZ) > 8) {
+        cullQueue = activeBlocks.values();
+        lastCullX = position.x;
+        lastCullZ = position.z;
+      }
+      const cullDeadline = performance.now() + Math.min(0.7, budgetMs * 0.4);
+      while (cullQueue && performance.now() < cullDeadline) {
+        const next = cullQueue.next();
+        if (next.done) cullQueue = null;
+        else cullRecord(next.value, position);
+      }
+      if (activeJob || pending.size) advanceJob(start + Math.max(0.5, budgetMs), position);
+    },
+    flush(position) {
+      setCenter(position);
+      for (const key of [...activeBlocks.keys()]) {
+        const record = activeBlocks.get(key)!;
+        if (Math.hypot(record.cx - center.x, record.cz - center.z) > retainRadius) removeBlock(key);
+      }
+      completeAll();
+      cullBatches(center);
+      lastCullX = center.x;
+      lastCullZ = center.z;
+      cullQueue = null;
+    },
+    dispose() {
+      activeJob = null;
+      cullQueue = null;
+      pending.clear();
+      for (const key of [...activeBlocks.keys()]) removeBlock(key);
+      for (const geometry of Object.values(near)) geometry.dispose();
+      far.dispose();
+      for (const material of [nearMaterial, farMaterial, understoryMaterial]) material.dispose();
+      atlas.dispose();
+    },
+    stats() {
+      let batchCount = 0;
+      for (const record of activeBlocks.values()) batchCount += record.batches.length;
+      return { blocks: activeBlocks.size, pending: pending.size, batches: batchCount, queued: activeJob !== null };
     },
   };
 }
