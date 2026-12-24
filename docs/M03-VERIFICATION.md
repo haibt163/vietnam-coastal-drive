@@ -10,6 +10,8 @@
 | `npm.cmd run test:browser` | 2/2 passed in 3.0 minutes on the corrected build. Includes controls, both directional arrival messages, the keyboard turnaround, cruise on both grades, camera modes, graphics presets, audio activation, and the screenshot sweep. |
 | `node.exe --import tsx tools/verify-route-surface.ts` | 178,596 detailed mesh samples. Six lateral positions every 2 m, including the widened right edge, in all three presets. Clearance ranged from 0.177 to 0.453 m under the pavement samples. No missing mesh, pavement penetration, or test-limit gap. |
 | `node.exe tools/build-geography.mjs` | Rebuilt the runtime polygons from the tracked source subset. `git diff --exit-code -- src/geography-data.ts` passed. |
+| `node.exe tools/verify-preview.mjs` | Production preview loaded all 15 local image assets and reported zero page, console or request errors. The in-browser audio signal was active, fell below 0.00001 RMS on mute, and resumed. |
+| `node.exe tools/verify-m03-viewer.mjs` | Chrome decoded 38 route images, two matched comparison pairs and both gameplay clips. |
 
 The driving report gives fixed-step tests, keyboard steering measurements and model parameters. The asset register describes the map sources, smoothed summit profile and authored first 3 km. [Driving measurements](M03-DRIVING.md) · [Asset and map sources](ASSETS.md).
 
@@ -46,3 +48,11 @@ During the matched traces, the texture count stayed at 27 on Low and Medium and 
 Batching distant foliage reduced submissions without changing tree density. An isolated candidate reached 54.71 FPS and 19.28 FPS 1% low in the matched Low run. A separate controlled hairpin diagnostic moved streaming until after draw submission. Its average and 1% low moved from 49.90/12.46 to 51.80/14.61 FPS, while the same 117 ms stall repeated near 9,214 m. The revised ordering was kept out of the delivered build. In the standard-order diagnostic, streaming averaged 0.40 ms per frame, and the render call took 113.4 ms on the frame that preceded the stall. The outcome varies with the session and does not support a reliable Low frame-pacing pass.
 
 An instrumented WebGL run traced 160.6 ms of one first-use stall to `getProgramInfoLog` around 9,213 m. Precompiling the static road before the first frame reduced that query to 60.3 ms in a trial, but the same first-use block remained. Those timings are diagnostic and separate from the matched benchmark. The trial was kept out of the delivered build. Further work should identify the specific shader variant and test cold-draw behaviour on the GPUs used by playtesters.
+
+## Rendered visual review
+
+I inspected the kilometre sweep, full-size views of the cut faces and hairpin, the Hải Vân Quan approach, Lăng Cô bay, the café and turnout, and all three cameras across the presets. The corrected 9,196 m frame shows continuous edge paint and removes the strong diagonal terrain bands. The two matched views use the archived M02 camera coordinates. The 500 m road alignment, cliff profile and framing agree visually, with different incidental planting and rocks. At 2,997 m the original end-rail frame now shows road continuing past the lookout.
+
+Both clips were decoded with `ffprobe.exe`, inspected at sampled frames, and decoded through the viewer in Chrome. The 20.92 s summit clip has 582 frames and the 21.87 s descent clip has 613, both at 1280 × 720. They record moving gameplay at normal simulation speed. The recording pipeline affects its pacing figures, which are excluded from the performance table. [Local route viewer](http://127.0.0.1:5173/screenshots/m03/) · [Summit clip](../screenshots/m03/summit.webm) · [Lăng Cô clip](../screenshots/m03/lagoon.webm).
+
+The extension still has repeated canopy forms, some stretched textures on distant slopes, and simplified buildings and cabin surfaces. The rendered scenes remain recognizably procedural. The reviewed frames did not show a large road or water intersection. Consistent railway visibility, subtle foliage shimmer on other GPUs, and camera clearance from every off-centre driving line remain unverified.

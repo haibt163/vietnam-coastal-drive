@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hải Vân · Milestone 03 route review</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; padding: clamp(12px, 2.5vw, 32px); max-width: 1360px; background: #102123; color: #f1f6ee; font: 16px/1.5 "Segoe UI", sans-serif; }
+  header, nav, footer { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 22px; }
+  header { justify-content: space-between; }
+  h1 { font: normal clamp(23px, 3vw, 39px) Georgia, serif; margin: 0; }
+  a { color: #9ce2ca; }
+  nav, footer { margin: 14px 0; }
+  select { display: block; font: inherit; color: inherit; background: #1e383b; border: 1px solid #678685; max-width: 100%; padding: 6px 12px; }
+  figure { position: relative; margin: 0; background: #203336; aspect-ratio: 16 / 9; overflow: hidden; }
+  img { position: absolute; width: 100%; height: 100%; object-fit: contain; }
+  #before { clip-path: inset(0 calc(100% - var(--split, 50%)) 0 0); }
+  #split { accent-color: #9ce2ca; width: min(200px, 50vw); }
+  p { color: #b5d2cc; font-size: 14px; }
+  [hidden] { display: none !important; }
+</style>
+<header>
+  <h1>Hải Vân · Complete pass</h1>
+  <a href="/">Open the drive</a>
+</header>
+<nav aria-label="Rendered checkpoints">
+  <label>Checkpoint <select id="checkpoint"></select></label>
+  <a href="summit.webm">Watch the summit approach</a>
+  <a href="lagoon.webm">Watch the Lăng Cô descent</a>
+</nav>
+<figure><img id="after" alt=""><img id="before" alt="Milestone 02 at the same station and preset" hidden></figure>
+<footer>
+  <a id="current">Open M03 frame</a>
+  <label id="comparison" hidden><input type="checkbox" id="compare"> Show Milestone 02</label>
+  <input type="range" id="split" value="50" aria-label="Percentage of Milestone 02 shown from the left" hidden>
+  <a id="previous" hidden>Open M02 frame</a>
+</footer>
+<p id="caption"></p>
+<p>Geographical data from <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>.</p>
+<script>
+  const el = id => document.getElementById(id)
+  const route = {
+    0: 'Đà Nẵng approach', 1: 'Southern coastal climb', 2: 'First switchback', 3: 'Bay lookout',
+    4: 'Forest ascent', 5: 'Lower ridge', 6: 'Evergreen canopy', 7: 'Upper forest',
+    8: 'Coastal switchbacks', 9: 'Summit climb', 10: 'Hải Vân Quan ridge', 11: 'Northern upper slope',
+    12: 'Northern forest', 13: 'Northern switchbacks', 14: 'Forested descent', 15: 'Northern ravines',
+    16: 'Lower mountain', 17: 'Lăng Cô approach', 18: 'Bay and lagoon', 19: 'Lăng Cô',
+  }
+  const poses = Object.entries(route).map(([km, title]) => [Number(km) * 1000, title])
+  poses.push([500, 'Southern coastline comparison', 'low', 'chase', 'low-500-chase.jpg'],
+    [2850, 'Lookout approach'], [2997, 'Lookout comparison', 'low', 'chase', 'low-2997-chase.jpg'],
+    [280, 'Đà Nẵng Bay, southbound', 'low', 'southbound'], [9196, '9.01 m hairpin'],
+    [9740, 'Hải Vân Quan approach'], [17540, 'Lower coastal slope'],
+    [18170, 'Lăng Cô panorama'], [19735, 'Lăng Cô café and turnout'],
+    [19837, 'Đầm Lập An destination'],
+    [1500, 'Southern forest', 'low', 'hood'], [1500, 'Southern forest', 'low', 'driver'])
+  for (const camera of ['chase', 'hood', 'driver']) {
+    poses.push([9740, 'Hải Vân Quan', 'medium', camera], [18170, 'Lăng Cô panorama', 'high', camera])
+  }
+  poses.sort((a, b) => a[0] - b[0])
+  for (const [index, [station, title, quality = 'low', camera = 'chase']] of poses.entries()) {
+    el('checkpoint').add(new Option(`${(station / 1000).toFixed(2)} km · ${title} · ${quality} / ${camera}`, index))
+    if (station === 500) el('checkpoint').value = index
+  }
+  function refresh() {
+    const [station, title, quality = 'low', camera = 'chase', historical] = poses[el('checkpoint').value]
+    el('after').src = el('current').href = `frames/${quality}-${station}-${camera}.jpg`
+    el('after').alt = `${title}, ${quality} preset, ${camera} view`
+    el('comparison').hidden = !historical
+    const comparing = historical && el('compare').checked
+    el('previous').hidden = el('split').hidden = el('before').hidden = !comparing
+    if (comparing) el('before').src = el('previous').href = `../m02/after/${historical}`
+    const matching = historical ? ' The comparison uses the same station, preset and archived camera pose.' : ''
+    el('caption').textContent = `1280 × 720, Chrome on Intel HD Graphics 4000.${matching}`
+  }
+  el('checkpoint').onchange = el('compare').onchange = refresh
+  el('split').oninput = () => document.querySelector('figure').style.setProperty('--split', el('split').value + '%')
+  refresh()
+</script>
+</html>

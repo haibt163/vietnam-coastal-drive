@@ -32,7 +32,8 @@ Last updated: 2026-12-24 (engineering takeover in progress).
 - **VERIFIED** — On the corrected build, `npm.cmd run typecheck`, `npm.cmd test` (24/24), and `npm.cmd run build` pass. The 692.21 kB main bundle still triggers Vite's chunk-size warning. The terrain regression compares the surface edge normals against a skirt-free reference.
 - **Latest verified remote correction** — `0cae7c62eed99b8e6eeb3572ed2c3c052e97a8db`.
 - **Owner decision** — The measured 49.9 FPS Low and 45.0 FPS Medium averages on the Dell XPS L521X are accepted. The original 20 FPS Low 1% low threshold is deferred as an acceptance gate for this hardware. Historical misses remain documented. Gameplay-breaking interruptions, leaks, missing scenery and crashes remain in scope. Overall milestone acceptance and merge require separate Owner approval.
-- **Current stage** — Final regression on the corrected build, hardware benchmarks, rendered traversals, viewer and PR delivery. The resumed workspace is `C:\Projects\vietnam-coastal-drive` on `feature/m03-full-hai-van-pass`. The development server is on `http://127.0.0.1:5173/`. Owner acceptance and merge approval remain pending.
+- **VERIFIED** — Corrected build passed the full browser suite (2/2), production preview with audio and mute checks, and 178,596 mesh clearance samples. The viewer passed browser decoding for 38 images, the two M02 camera comparisons and both moving clips. I inspected the route sweep, camera samples and frames from both clips.
+- **Current stage** — The repeated rendered traversal is running. The resumed workspace is `C:\Projects\vietnam-coastal-drive` on `feature/m03-full-hai-van-pass`, with the development server on `http://127.0.0.1:5173/`. The external playtest guide and Owner decision are pushed at `6ef45cf08a1b3ae04efd864aa2c606964ff1f9da`.
 
 ## Handover checkpoint — full-route simulation tests verified
 
