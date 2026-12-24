@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { Vector3 } from 'three'
 import { Route, clamp, wrapAngle } from '../src/route'
 import { Simulation, idleInput } from '../src/simulation'
 
@@ -61,8 +62,9 @@ test('route coordinates, nearest projection and terrain clearance agree', () => 
 
 test('acceleration, progressive braking, reverse, steering, handbrake and recovery', () => {
   const sim = new Simulation(route)
+  sim.recover(120)
   run(sim, 2, { ...idleInput, throttle: 1 })
-  assert.ok(sim.speed > 4 && sim.distance > 12)
+  assert.ok(sim.speed > 4 && sim.distance > 124)
   const initial = sim.speed
   run(sim, 0.35, { ...idleInput, brake: 1 })
   assert.ok(sim.speed < initial && sim.speed > 0 && sim.braking)
@@ -89,6 +91,22 @@ test('barrier prevents leaving the road and slows the vehicle', () => {
   assert.ok(sim.speed < 4)
 })
 
+test('reverse holds at the starting barrier and pulls away cleanly', () => {
+  const sim = new Simulation(route)
+  const reverse = { ...idleInput, brake: 1 }
+  run(sim, 0.18, reverse)
+  assert.equal(sim.speed, 0)
+  run(sim, 0.4, reverse)
+  assert.ok(sim.speed < -0.5)
+  run(sim, 4.5, reverse)
+  assert.equal(sim.collisions, 1)
+  assert.ok(sim.distance >= 2.1)
+  assert.ok(sim.speed > -0.2)
+  run(sim, 2, { ...idleInput, throttle: 1 })
+  assert.ok(sim.speed > 4)
+  assert.ok(sim.distance > 6)
+})
+
 test('cruise control maintains speed and disengages with braking', () => {
   const sim = new Simulation(route)
   run(sim, 1.6, { ...idleInput, throttle: 1 })
@@ -99,6 +117,142 @@ test('cruise control maintains speed and disengages with braking', () => {
   assert.ok(Math.abs(sim.speed - target) < 1.1)
   sim.step({ ...idleInput, brake: 0.3 }, dt)
   assert.equal(sim.cruise, null)
+})
+
+// Use a straight road with a constant grade so acceleration and braking
+// results do not depend on the vehicle's line through a particular bend.
+function testRoad(grade: number) {
+  const sample = (distance: number) => ({ x: 0, y: distance * grade, z: distance, heading: 0, grade, curvature: 0 })
+  return {
+    length: 1800,
+    sample,
+    at: (distance: number, offset: number) => new Vector3(offset, sample(distance).y + 0.04, distance),
+    nearest: (x: number, z: number) => ({ distance: z, offset: x, point: sample(z) }),
+    rightEdge: () => 4,
+  }
+}
+
+function accelerationTime(sim: Simulation, kmh: number) {
+  const accelerator = { ...idleInput, throttle: 1 }
+  for (let i = 1; i <= 60 * 35; i++) {
+    sim.step(accelerator, dt)
+    if (sim.speed * 3.6 >= kmh) return i * dt
+  }
+  return Infinity
+}
+
+function brakingDistance(sim: Simulation, kmh: number) {
+  sim.recover(850)
+  sim.speed = kmh / 3.6
+  for (let i = 0; i < 60 * 10 && sim.speed > 0; i++) sim.step({ ...idleInput, brake: 1 }, dt)
+  assert.ok(sim.speed <= 0)
+  return sim.distance - 850
+}
+
+test('passenger car acceleration, stopping and steering envelope', () => {
+  const sim = new Simulation(testRoad(0))
+  sim.recover(100)
+  const zeroTo60 = accelerationTime(sim, 60)
+  sim.recover(100)
+  const zeroTo100 = accelerationTime(sim, 100)
+  const stop60 = brakingDistance(sim, 60)
+  const stop80 = brakingDistance(sim, 80)
+  const steering = { ...idleInput, steer: 1 }
+  sim.recover(850)
+  run(sim, 2, steering)
+  sim.speed = 2
+  const slowYaw = sim.yaw
+  sim.step(steering, dt)
+  const radius = sim.speed * dt / Math.abs(wrapAngle(sim.yaw - slowYaw))
+
+  sim.recover(850)
+  sim.speed = 80 / 3.6
+  let lateral80 = 0
+  for (let i = 0; i < 30; i++) {
+    const yaw = sim.yaw
+    sim.step(steering, dt)
+    lateral80 = Math.max(lateral80, sim.speed * Math.abs(wrapAngle(sim.yaw - yaw)) / dt)
+  }
+  assert.ok(zeroTo60 > 4.5 && zeroTo60 < 8)
+  assert.ok(zeroTo100 > 13 && zeroTo100 < 22)
+  assert.ok(stop60 > 14 && stop60 < 21)
+  assert.ok(stop80 > 25 && stop80 < 36)
+  assert.ok(radius > 3.8 && radius < 4.5)
+  assert.ok(lateral80 > 6 && lateral80 <= 7.5)
+  assert.ok(sim.roll > 0.02, 'The body rolls toward the outside of the right-hand turn')
+  console.log({ zeroTo60, zeroTo100, stop60, stop80, radius, lateral80 })
+})
+
+test('coasting, climbing and cruise on positive and negative 8% grades', () => {
+  const sim = new Simulation(testRoad(0.08))
+  sim.recover(850, 1)
+  const uphill60 = accelerationTime(sim, 60)
+  const coast = [1, -1].map(direction => {
+    sim.recover(850, direction)
+    sim.speed = 10
+    run(sim, 5)
+    return sim.speed * 3.6
+  })
+  const cruise = [1, -1].map(direction => {
+    sim.recover(850, direction)
+    sim.speed = 50 / 3.6
+    sim.toggleCruise()
+    let maxError = 0
+    for (let i = 0; i < 60 * 10; i++) {
+      sim.step(idleInput, dt)
+      maxError = Math.max(maxError, Math.abs(sim.speed * 3.6 - 50))
+    }
+    return maxError
+  })
+  assert.ok(uphill60 > 7 && uphill60 < 10)
+  assert.ok(coast[0] < 27 && coast[1] > 36)
+  assert.ok(cruise.every(error => error < 1))
+  console.log({ uphill60, coast, cruise })
+})
+
+test('held keyboard inputs clear the tightest hairpin both ways before lane recovery', () => {
+  const apex = route.points.reduce((tightest, point, index) =>
+    Math.abs(point.curvature) > Math.abs(route.points[tightest].curvature) ? index : tightest, 0) * route.step
+  for (const direction of [1, -1]) {
+    const sim = new Simulation(route)
+    sim.recover(apex - 42 * direction, direction)
+    let controls = idleInput
+    let maxLaneError = 0
+    let maxLateral = 0
+    let apexSpeed = 0
+    for (let i = 0; i < 60 * 22; i++) {
+      if (i % 6 === 0) {
+        const aim = route.at(sim.distance + direction * 4.5, 1.85 * direction)
+        const yawError = wrapAngle(Math.atan2(aim.x - sim.x, aim.z - sim.z) - sim.yaw)
+        controls = {
+          throttle: Number(sim.speed < 5),
+          brake: Number(sim.speed > 5.6),
+          steer: Math.abs(yawError) > 0.035 ? Math.sign(yawError) : 0,
+          handbrake: false,
+        }
+      }
+      const before = sim.distance
+      sim.step(controls, dt)
+      if ((before - apex) * direction < 0 && (sim.distance - apex) * direction >= 0) apexSpeed = sim.speed * 3.6
+      maxLaneError = Math.max(maxLaneError, Math.abs(sim.offset - 1.85 * direction))
+      maxLateral = Math.max(maxLateral, Math.abs(sim.lateralAcceleration))
+      if ((sim.distance - apex) * direction > 32) break
+    }
+    assert.ok((sim.distance - apex) * direction > 32, `Hairpin ended at ${sim.distance} m`)
+    assert.equal(sim.collisions, 0)
+    assert.ok(maxLaneError < 1.25, `Hairpin lane error ${maxLaneError} m`)
+    assert.ok(apexSpeed > 15 && apexSpeed < 22)
+    const arrived = sim.distance
+    sim.recover(arrived, direction)
+    const position = route.at(arrived, 1.85 * direction)
+    assert.equal(sim.distance, arrived)
+    assert.equal(sim.offset, 1.85 * direction)
+    assert.deepEqual([sim.x, sim.y, sim.z], [position.x, position.y, position.z])
+    assert.equal(sim.speed, 0)
+    assert.equal(sim.pitch, 0)
+    assert.equal(sim.roll, -0.01)
+    console.log({ apex, direction, apexSpeed, maxLaneError, maxLateral, collisions: sim.collisions })
+  }
 })
 
 // Pure-pursuit guidance supplies only throttle, brake and steering inputs.
