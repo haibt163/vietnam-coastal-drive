@@ -1,7 +1,14 @@
 # Milestone 03 — Complete Hải Vân Pass
 
 Progress record for resumable engineering work. Owner acceptance remains pending.
-Last updated: 2026-12-24 (handover checkpoint; full-route Node tests pass; dev server stopped).
+Last updated: 2026-12-24 (engineering takeover in progress).
+
+## Takeover preflight
+
+- **VERIFIED** — Worktree `C:\Projects\vietnam-coastal-drive`, branch `feature/m03-full-hai-van-pass`. `git fetch origin`, `git ls-remote` and GitHub commit lookups confirm that `34c3c09` is an ancestor of the handover head `a3fc3c843212fca427e1f2fb81e7d072e0bc0fa9`, on the remote branch as well as locally. `origin/main` is `5e2304df96c9b0703806132350496efa527ce718`, the accepted M02 evidence commit. No tracked edits at takeover. All local research files and the ZIP remain in place.
+- **VERIFIED** — GitHub authentication is active. Public repository, [PR #1](https://github.com/haibt163/vietnam-coastal-drive/pull/1) open and ready for review, feature branch into `main`, no configured Actions workflows or check runs. Owner acceptance and approval to merge are pending.
+- **VERIFIED** — `npm.cmd run typecheck`, `npm.cmd test` (18/18), and `npm.cmd run build` passed. Vite reported 661.22 kB main JS and the existing chunk-size warning. Screenshot inspection works. Actual machine is the Dell XPS L521X, Core i7-3632QM, Windows 10 Home, with Intel HD 4000 and NVIDIA GT 640M adapters enumerated.
+- **Current stage** — Reproduce the Low pacing miss and review streamed terrain, handling and northern route identity against the existing implementation. The development server is on `http://127.0.0.1:5173/`.
 
 ## Handover checkpoint — full-route simulation tests verified
 
