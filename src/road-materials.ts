@@ -106,13 +106,15 @@ interface AsphaltDetails {
   gravel: THREE.Texture
 }
 
-function roadsideLighting(material: THREE.MeshStandardMaterial, dapple: THREE.Texture, details?: AsphaltDetails, paint = false) {
+function roadsideLighting(material: THREE.MeshStandardMaterial, dapple: THREE.Texture, details?: AsphaltDetails,
+  paint = false, edgePaint?: THREE.Texture) {
   material.onBeforeCompile = shader => {
     shader.uniforms.roadDapple = { value: dapple }
     if (details) {
       shader.uniforms.roadWear = { value: details.wear }
       shader.uniforms.roadGravel = { value: details.gravel }
     }
+    if (edgePaint) shader.uniforms.roadEdgePaint = { value: edgePaint }
     shader.vertexShader = shader.vertexShader.replace('#include <common>', `#include <common>
       attribute float roadShade;
       attribute float roadEdge;
@@ -133,6 +135,7 @@ function roadsideLighting(material: THREE.MeshStandardMaterial, dapple: THREE.Te
       varying vec2 vRoadWorld;
       varying vec2 vRoadMetric;
       ${details ? 'uniform sampler2D roadWear; uniform sampler2D roadGravel;' : ''}
+      ${edgePaint ? 'uniform sampler2D roadEdgePaint;' : ''}
     `)
     shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
       vec2 pattern = texture2D(roadDapple, vRoadWorld * vec2(0.074, 0.103)).rg;
@@ -157,6 +160,21 @@ function roadsideLighting(material: THREE.MeshStandardMaterial, dapple: THREE.Te
         }
       ` : ''}
       ${paint ? 'diffuseColor.rgb *= 1.0 - dirt * 0.25;' : ''}
+      ${edgePaint ? `
+        // The edge lines share the pavement triangles on the extension.
+        // An independently tessellated strip can cut into a tight hairpin.
+        float wander = 0.006 * sin(vRoadMetric.y * 2.5) + 0.009 * sin(vRoadMetric.y * 0.79);
+        float lineDistance = abs(abs(vRoadMetric.x) - 3.765);
+        float edgeFilter = clamp(fwidth(vRoadMetric.x) * 0.6, 0.004, 0.065);
+        float coverage = 1.0 - smoothstep(0.065 - wander - edgeFilter,
+          0.065 - wander + edgeFilter, lineDistance);
+        vec2 paintUv = vRoadMetric / 0.72;
+        vec2 paintDx = dFdx(paintUv), paintDy = dFdy(paintUv);
+        if (vRoadMetric.y >= 3000.0 && coverage > 0.001) {
+          vec4 pigment = textureGrad(roadEdgePaint, paintUv, paintDx, paintDy);
+          diffuseColor.rgb = mix(diffuseColor.rgb, pigment.rgb * vec3(0.76, 0.74, 0.69), coverage * pigment.a);
+        }
+      ` : ''}
     `)
     shader.fragmentShader = shader.fragmentShader.replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
       float strength = clamp(vRoadShade * 1.18, 0.0, 1.0);
@@ -172,7 +190,7 @@ function roadsideLighting(material: THREE.MeshStandardMaterial, dapple: THREE.Te
   }
   // Three caches shaders by function text, so distinguish the optional wear
   // samplers explicitly rather than letting an asphalt program shade paint.
-  material.customProgramCacheKey = () => details ? 'road-asphalt-4' : paint ? 'road-paint-4' : 'road-shade-4'
+  material.customProgramCacheKey = () => details ? 'road-asphalt-5' : edgePaint ? 'road-repair-5' : paint ? 'road-paint-4' : 'road-shade-4'
   return material
 }
 
@@ -223,8 +241,8 @@ export function createRoadMaterials() {
   const yellowPaint = whitePaint.clone()
   yellowPaint.color.set(0xecc34c)
   const red = new THREE.MeshStandardMaterial({ map: paintMap, color: 0xb73c2d, roughness: 0.85 })
-  roadsideLighting(asphalt, dapple, { wear, gravel })
-  roadsideLighting(repair, dapple)
+  roadsideLighting(asphalt, dapple, { wear, gravel }, false, paintMap)
+  roadsideLighting(repair, dapple, undefined, false, paintMap)
   for (const material of [shoulder, concreteSurface, drainDark]) roadsideLighting(material, dapple)
   for (const material of [whitePaint, yellowPaint]) roadsideLighting(material, dapple, undefined, true)
   return { asphalt, repair, shoulder, concrete, concreteSurface, drainDark, masonry, metal, rail, white, whitePaint, yellowPaint, red }

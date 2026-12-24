@@ -210,10 +210,12 @@ export function createRoad(scene: THREE.Object3D, route: Route) {
     ])
     group.add(strip(route, start, end, -5.55, -5.70, -0.109, -0.109, drainDark))
 
-    batch(group, [
-      strip(route, start, end, s => -3.83 + stripeWander(s), s => -3.70 - stripeWander(s), 0.018, 0.018, whitePaint, 1.5),
-      strip(route, start, end, s => 3.70 - stripeWander(s), s => 3.83 + stripeWander(s), 0.018, 0.018, whitePaint, 1.5),
-    ])
+    if (start < 3000) {
+      batch(group, [
+        strip(route, start, end, s => -3.83 + stripeWander(s), s => -3.70 - stripeWander(s), 0.018, 0.018, whitePaint, 1.5),
+        strip(route, start, end, s => 3.70 - stripeWander(s), s => 3.83 + stripeWander(s), 0.018, 0.018, whitePaint, 1.5),
+      ])
+    }
     // Short patches of newer bitumen and swept-over repair boundaries.
     const patches = []
     for (let j = 0; j < 2; j++) {

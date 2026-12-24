@@ -209,6 +209,20 @@ test('detail mesh and nearest projection cover the northern turnaround shoulder'
         `Endpoint surface clearance is ${clearance} m at offset ${offset}`)
     }
     assert.ok(checkRoadClearance(terrain, group, route.length - 80, 65) > 100)
+    const tile = terrain.tiles.find(candidate => candidate.resolution === 64)
+    assert.ok(tile, 'Expected a full-resolution detail tile near the northern turnaround')
+    const { geometry } = tile.mesh
+    const cap = new THREE.BufferGeometry()
+    cap.setAttribute('position', geometry.getAttribute('position'))
+    cap.setIndex(new THREE.BufferAttribute(geometry.index!.array.slice(0, 64 * 64 * 6), 1))
+    cap.computeVertexNormals()
+    const actual = geometry.getAttribute('normal')
+    const expected = cap.getAttribute('normal')
+    for (let i = 0; i < 65; i++) {
+      assert.ok(Math.hypot(actual.getX(i) - expected.getX(i), actual.getY(i) - expected.getY(i),
+        actual.getZ(i) - expected.getZ(i)) < 0.00001, 'Skirts must not tint the visible surface normals')
+    }
+    cap.dispose()
   } finally {
     terrain.dispose()
   }

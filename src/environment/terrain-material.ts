@@ -78,13 +78,22 @@ export function createTerrainMaterials(quality: Quality, canopy: THREE.Texture) 
         vec2 rockUv = vec2(dot(p.xz, vec2(0.18, 0.14)),
                            p.y * 0.18 - p.x * 0.08 + p.z * 0.06) + .31 * warp;
         vec3 bedrock = texture2D(rockMap, rockUv).rgb;
+        vec3 slope = abs(normalize(vSurfaceNormal));
+        float rockFace = smoothstep(3200.0, 3800.0, p.z) * (1.0 - smoothstep(.22, .67, slope.y));
+        if (rockFace > .01 && vSurfaceWeights.x > .17) {
+          // The original oblique projection can run almost parallel to a
+          // steep face. Blend two wall projections to keep grain in scale.
+          vec3 sideZ = texture2D(rockMap, p.zy * .21 + warp * .25).rgb;
+          vec3 sideX = texture2D(rockMap, p.xy * .21 + warp * .25).rgb;
+          float axis = smoothstep(.18, .82, slope.x / max(.001, slope.x + slope.z));
+          bedrock = mix(bedrock, mix(sideX, sideZ, axis), rockFace);
+        }
         bedrock = mix(bedrock, vec3(dot(bedrock, vec3(0.299, 0.587, 0.114))), 0.47);
         float exposure = smoothstep(.12, .74, vSurfaceWeights.x + (bedrock.g - .20) * .42);
         ground = mix(ground, bedrock * vec3(1.20, 1.19, 1.15), exposure);
         vec3 forest = texture2D(canopyMap, (groundUv + warp * 2.6 + vec2(0.0,p.y * .39)) / 112.0).rgb;
         // The northern escarpments need canopy projection along their
         // faces. Top-down UVs otherwise shear crowns into vertical bands.
-        vec3 slope = abs(normalize(vSurfaceNormal));
         float flank = smoothstep(8500.0, 9850.0, p.z) * (1.0 - smoothstep(.28, .77, slope.y));
         if (flank > .01 && vSurfaceWeights.w > .18) {
           vec3 alongZ = texture2D(canopyMap, (p.zy + warp) / 86.0).rgb;

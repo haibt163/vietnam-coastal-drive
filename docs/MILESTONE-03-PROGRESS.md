@@ -24,7 +24,13 @@ Last updated: 2026-12-24 (engineering takeover in progress).
 - **FAILED in intermediate run** — Batching recovered 54.71 FPS average and a 41 FPS minimum rolling second in the matched 35 s Low test, at 198 calls and 396,822 triangles. The measured 19.28 FPS 1% low was 0.72 FPS below target. The isolated pre-batch run had 243 calls and 14.31 FPS 1% low. The final integrated shaders and expanded scenic work require separate measurements.
 - **VERIFIED** — 475.04 m modeled summit at 10,002 m. Follow-up 30 m SRTM data returned 484 m along the fitted road and 489 m at the gate. The municipal pass estimate is approximately 500 m. The grade-capped driving profile is retained as a gameplay approximation. See [asset and geographical notes](ASSETS.md).
 - **VERIFIED** — Integrated `npm.cmd run typecheck`, `npm.cmd test` (24/24) and `npm.cmd run build` pass. Vite output is 690.37 kB main JS, 201.59 kB gzip, with the existing chunk-size warning. The browser controls test passed, including north and south finish notices, the keyboard turnaround at Lăng Cô, southbound recovery, both directions of cruise on the southern grade, preset changes and the running audio context.
-- **Current stage** — Full browser regression and rendered capture, followed by matched benchmarks, continuous rendered traversal and final evidence delivery. The dev server is on `http://127.0.0.1:5173/`.
+- **Latest verified remote integration checkpoint** — `161a3cd31c7d7b04af92c1a4c0dd66e9a03054f6` carries the complete route, camera and streaming integration.
+
+## Visual correction checkpoint
+
+- **VERIFIED** — The integrated browser suite passed 2/2 before the second visual pass. In the original 9,196 m capture, thin white edge strips intermittently cut into the asphalt. Deep terrain skirts affected the slope normals along tile boundaries. The corrected Low capture shows continuous edge paint and no dark diagonal bands at the inspected hairpin. The extension now shades worn edge paint on the pavement itself and computes top-surface normals separately from skirt triangles. The accepted southern edge markings retain their original geometry.
+- **VERIFIED** — On the corrected build, `npm.cmd run typecheck`, `npm.cmd test` (24/24), and `npm.cmd run build` pass. The 692.21 kB main bundle still triggers Vite's chunk-size warning. The terrain regression compares the surface edge normals against a skirt-free reference.
+- **Current stage** — Final regression on the corrected build, hardware benchmarks, rendered traversals, viewer and PR delivery. The resumed workspace is `C:\Projects\vietnam-coastal-drive` on `feature/m03-full-hai-van-pass`. The development server is on `http://127.0.0.1:5173/`. Owner acceptance and merge approval remain pending.
 
 ## Handover checkpoint — full-route simulation tests verified
 

@@ -483,6 +483,7 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
         indices.push(a, c, b, b, c, d);
       }
     }
+    const surfaceIndexCount = indices.length;
     // Outer skirts hide any seam between high-resolution detail tiles and
     // the coarse far mesh while a frontier tile is loading.
     for (let k = 0; k < skirtCount; k++) {
@@ -503,8 +504,12 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-    geometry.setIndex(indices);
+    const allIndices = new Uint16Array(indices);
+    const shadeSurfaceSeparately = info.z >= 3200;
+    const normalIndices = shadeSurfaceSeparately ? allIndices.subarray(0, surfaceIndexCount) : allIndices;
+    geometry.setIndex(new THREE.BufferAttribute(normalIndices, 1));
     geometry.computeVertexNormals();
+    if (shadeSurfaceSeparately) geometry.setIndex(new THREE.BufferAttribute(allIndices, 1));
     const normals = geometry.getAttribute('normal');
     for (let j = 0; j <= n; j++) {
       for (let i = 0; i <= n; i++) {
@@ -517,6 +522,7 @@ export function createTerrain(group: THREE.Group, route: Route, quality: Quality
     }
     for (let k = 0; k < skirtCount; k++) {
       const src = boundary[k], dst = gridVerts + k;
+      if (shadeSurfaceSeparately) normals.setXYZ(dst, normals.getX(src), normals.getY(src), normals.getZ(src));
       colors[dst * 3] = colors[src * 3];
       colors[dst * 3 + 1] = colors[src * 3 + 1];
       colors[dst * 3 + 2] = colors[src * 3 + 2];
