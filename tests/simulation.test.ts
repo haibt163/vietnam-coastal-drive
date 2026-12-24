@@ -9,10 +9,11 @@ const run = (sim: Simulation, seconds: number, input = idleInput) => {
   for (let i = 0; i < Math.round(seconds / dt); i++) sim.step(input, dt)
 }
 
-test('route has continuous 3 km alignment, manageable grades and no intersecting sections', () => {
+test('route has continuous full-pass alignment, manageable grades and no intersecting sections', () => {
   let length = 0
   let maxGrade = 0
   let maxCurvature = 0
+  let maxHeadingStep = 0
   for (let i = 1; i < route.points.length; i++) {
     const a = route.points[i - 1]
     const b = route.points[i]
@@ -21,11 +22,14 @@ test('route has continuous 3 km alignment, manageable grades and no intersecting
     length += step
     maxGrade = Math.max(maxGrade, Math.abs(b.grade))
     maxCurvature = Math.max(maxCurvature, Math.abs(b.curvature))
-    assert.ok(Math.abs(wrapAngle(b.heading - a.heading)) < 0.22)
+    maxHeadingStep = Math.max(maxHeadingStep, Math.abs(wrapAngle(b.heading - a.heading)))
   }
-  assert.ok(length >= 3000 && length < 3020)
+  assert.ok(route.length > 19800 && route.length < 19900)
+  assert.ok(Math.abs(length - route.length) < 40, `3D length ${length} differs from station length ${route.length}`)
   assert.ok(maxGrade < 0.10)
-  assert.ok(maxCurvature < 0.07)
+  // The surveyed alignment tightens to a 9 m hairpin, so allow 0.115 m^-1.
+  assert.ok(maxCurvature < 0.115, `unexpected minimum radius ${1 / maxCurvature}`)
+  assert.ok(maxHeadingStep < 0.24)
   for (let i = 0; i < route.points.length; i += 5) {
     for (let j = i + 25; j < route.points.length; j += 5) {
       const a = route.points[i]
@@ -33,16 +37,23 @@ test('route has continuous 3 km alignment, manageable grades and no intersecting
       assert.ok(Math.hypot(a.x - b.x, a.z - b.z) > 12, `Road overlaps near ${i * 2} m and ${j * 2} m`)
     }
   }
-  console.log({ length, maxGrade, minimumCurveRadius: 1 / maxCurvature })
+  console.log({ length: route.length, surfaceLength: length, maxGrade, minimumCurveRadius: 1 / maxCurvature })
 })
 
 test('route coordinates, nearest projection and terrain clearance agree', () => {
   for (let s = 5; s <= route.length - 5; s += 7) {
-    for (const offset of [-3.9, -1.85, 0, 1.85, 3.9]) {
+    const centre = route.at(s, 0)
+    const centreNearest = route.nearest(centre.x, centre.z)
+    assert.ok(Math.abs(centreNearest.distance - s) < 0.08)
+    assert.ok(Math.abs(centreNearest.offset) < 0.05)
+    assert.ok(route.terrainHeight(centre.x, centre.z) < centre.y - 0.07)
+    for (const offset of [-3.9, -1.85, 1.85, 3.9]) {
       const p = route.at(s, offset)
       const nearest = route.nearest(p.x, p.z)
-      assert.ok(Math.abs(nearest.distance - s) < 0.21)
-      assert.ok(Math.abs(nearest.offset - offset) < 0.03)
+      // At the 9 m hairpins an offset point can project onto the adjacent
+      // segment; it must still stay on the same road section and lane side.
+      assert.ok(Math.abs(nearest.distance - s) < 1.5)
+      assert.ok(Math.abs(nearest.offset - offset) < 0.25)
       assert.ok(route.terrainHeight(p.x, p.z) < p.y - 0.07)
     }
   }
@@ -98,7 +109,7 @@ function traverse(direction: 1 | -1) {
   let seconds = 0
   let maxOffset = 0
   let travelled = 0
-  for (let i = 0; i < 60 * 500; i++) {
+  for (let i = 0; i < 60 * 2400; i++) {
     const speed = Math.max(0, sim.speed)
     const lookAhead = 6 + speed * 0.57
     const targetDistance = clamp(sim.distance + lookAhead * direction, 0, route.length)
@@ -119,8 +130,8 @@ function traverse(direction: 1 | -1) {
     maxOffset = Math.max(maxOffset, Math.abs(sim.offset))
     if (direction === 1 ? sim.distance > route.length - 5 : sim.distance < 5) break
   }
-  assert.ok(direction === 1 ? sim.distance > 2995 : sim.distance < 5, `Stopped at ${sim.distance}m`)
-  assert.ok(travelled > 2990)
+  assert.ok(direction === 1 ? sim.distance > route.length - 5 : sim.distance < 5, `Stopped at ${sim.distance}m`)
+  assert.ok(travelled > route.length - 10)
   assert.equal(sim.collisions, 0)
   assert.ok(maxOffset < 3.6)
   console.log({ direction, seconds, travelled, maxOffset, collisions: sim.collisions })

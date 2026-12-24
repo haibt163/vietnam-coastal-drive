@@ -1,9 +1,40 @@
 # Milestone 03 — Complete Hải Vân Pass
 
 Progress record for resumable engineering work. Owner acceptance remains pending.
-Last updated: 2026-12-24 (streaming checkpoint; work paused for Owner instruction).
+Last updated: 2026-12-24 (handover checkpoint; full-route Node tests pass; dev server stopped).
 
-## Streaming + performance checkpoint (current work, committed on top of 4c59e2e)
+## Handover checkpoint — full-route simulation tests verified
+
+Changed after the streaming checkpoint:
+
+- `tests/simulation.test.ts` updated from the old 3 km contract to the full
+  19,842 m station route:
+  - continuity test now checks route length bounds, 3D surface length,
+    maximum grade, the surveyed ~9.0 m minimum radius, heading continuity and
+    self-separation;
+  - nearest-projection test checks exact centreline projection plus lane-offset
+    projection and terrain clearance across the whole route, with an explicit
+    allowance for adjacent-segment projection at the tight hairpins;
+  - both autonomous pure-pursuit traversals now run for up to 2,400 simulated
+    seconds and assert full-route completion (northbound and southbound).
+
+VERIFIED in this handover checkpoint:
+
+- `npm.cmd test` — **18/18 pass**. Full-route simulation traversals:
+  - northbound: 1,452.2 s, 19,834.0 m travelled, max offset 3.02 m,
+    0 collisions;
+  - southbound: 1,453.8 s, 19,834.2 m travelled, max offset 2.78 m,
+    0 collisions.
+- `npm.cmd run typecheck` — pass.
+
+Still UNVERIFIED / outstanding from this checkpoint (no code changes here):
+full-route browser tests (`tests/browser.spec.ts` still contains 3 km
+finish/inspection assumptions), full-route browser traversal both directions,
+Medium/High benchmarks, Low 1% low improvement, Step 3 route identity/materials,
+Step 4 handling/camera/audio measurements, and production preview/launcher.
+The local dev server was stopped and no session background jobs remain running.
+
+## Streaming + performance checkpoint (committed on top of 4c59e2e)
 
 Changed in this checkpoint:
 
