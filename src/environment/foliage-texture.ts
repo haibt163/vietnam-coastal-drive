@@ -12,7 +12,14 @@ const PADDING = 8;
 
 /** Locally bundled atlas of photographic leaf scans, bark and baked cutouts. */
 export function foliageAtlas() {
-  const texture = new THREE.TextureLoader().load(import.meta.env.BASE_URL + 'foliage/tropical-atlas.webp');
+  if (typeof document === 'undefined') {
+    const fallback = new THREE.DataTexture(new Uint8Array([70, 120, 55, 255]), 1, 1);
+    fallback.colorSpace = THREE.SRGBColorSpace;
+    fallback.needsUpdate = true;
+    return fallback;
+  }
+  const base = import.meta.env?.BASE_URL ?? '/';
+  const texture = new THREE.TextureLoader().load(base + 'foliage/tropical-atlas.webp');
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.magFilter = THREE.LinearFilter;
   texture.minFilter = THREE.LinearMipmapLinearFilter;

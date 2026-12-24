@@ -412,6 +412,7 @@ function main() {
           renderer: rendererName, calls: renderer.info.render.calls,
           triangles: renderer.info.render.triangles, textures: renderer.info.memory.textures,
           geometries: renderer.info.memory.geometries,
+          environment: environment.stats(),
           cameraClearance: camera.position.y - route.terrainHeight(-camera.position.x, camera.position.z),
           cameraMountError: camera.position.distanceTo(desiredCamera),
         }),
@@ -421,6 +422,8 @@ function main() {
           sim.recover(distance < 12 ? 12 : distance, direction)
           changeCamera(mode)
           syncMenus()
+          logicalPosition.set(sim.x, sim.y, sim.z)
+          environment.flush(logicalPosition)
           updateVehicle(0)
           updateCamera(0)
           updateHUD()

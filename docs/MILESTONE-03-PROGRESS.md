@@ -1,7 +1,113 @@
 # Milestone 03 — Complete Hải Vân Pass
 
 Progress record for resumable engineering work. Owner acceptance remains pending.
-Last updated: 2026-12-24 (Step 1 land/water + terrain model checkpoint).
+Last updated: 2026-12-24 (streaming checkpoint; work paused for Owner instruction).
+
+## Streaming + performance checkpoint (current work, committed on top of 4c59e2e)
+
+Changed in this checkpoint:
+
+- `src/route.ts`: replaced the per-vertex global terrain kernel with a fast hybrid
+  model: a 64 m bilinear macro grid of road elevation and road-to-shore distance
+  (built by splatting 32 m road samples in the constructor), analytic ridge /
+  ravine / shoreline relief, a local distance-kernel cross-section limited to
+  the 72 m road corridor, and a near-pavement anchor so pavement never floats or
+  sinks. Station cut parameters are precomputed per 4 m station. Accepted M02
+  first-3 km uses the original M02 terrain maths (lookout spur preserved) and
+  heading-normal cross-sections up to 3000 m, easing to segment normals by
+  3250 m. Added shared `isOpenVista()` windows (first 3 km identical to M02,
+  then summit / northern coastal sections only).
+- `src/environment/terrain.ts`: lazy `TerrainSystem` replacing eager full-bbox
+  construction. 128 m detail tiles are loaded in an active square around the
+  streamed centre (half 3 tiles Low/Medium = 896 m, half 4 High = 1152 m),
+  with static seam-safe edge resolutions, outer skirts, 1024 m far chunks on
+  a 64 m grid (far fragments discarded inside the active detail rectangle by
+  shader uniform), and 256 m streamed cliff-outcrop chunks. Tile generation is
+  generator-based so frame budgets stop between rows. `flush(position)` loads
+  a complete set synchronously; jumps >120 m reset detail coverage.
+- `src/environment/vegetation.ts`: lazy 128 m block `VegetationSystem`.
+  Roadside understory is generated per road station from a fixed per-station
+  RNG and only plants belonging to the current block are added; forest uses
+  the block-coordinate seed (`73856093/19349663 ^ 718`) independent of load
+  order. Near/far LOD instancing and per-batch culling are preserved; new
+  blocks are culled individually, full cull every 16 m. Block generation is
+  incremental with a generator budget.
+- `src/environment.ts`: look-ahead centre (110/145/185 m by preset), streaming
+  budgets (terrain 2.6–4.2 ms, vegetation 2.0–3.2 ms), synchronous flush on
+  far jumps (>220 m), environment stats, resource disposal.
+- `src/main.ts`: `inspect()` flushes the streamed world before the frame and
+  snapshot exposes environment stats.
+- `src/environment/foliage-texture.ts`: safe base URL and 1×1 DataTexture
+  fallback for headless tests.
+- `tests/terrain.test.ts`: rewritten for streamed `createTerrain` (`flush`,
+  raycast clearance, tile seams, incremental streaming/unload bound, outcrops).
+
+VERIFIED in this checkpoint:
+
+- `npm.cmd run typecheck` — pass.
+- `npx.cmd tsx --test tests/geography.test.ts tests/terrain.test.ts` — 11/11 pass.
+  Includes full-route terrain/nearest checks, hairpin continuity, M02 regression,
+  all three presets' streamed mesh clearance/seams/outcrops, and incremental
+  streaming/unload.
+- `npm.cmd run build` — pass (661.22 kB JS, 189.69 kB gzip; Vite >500 kB warning).
+- First 3 km vs accepted M02 (`5e2304d`): sampled `route.at()` difference
+  0.0000 m for s <= 3000 m; terrain mean difference 0.000 m, max 0.044 m up to
+  s = 2900 m.
+- Dev server browser smoke (Playwright, Chrome, 1280×720, ANGLE Intel HD
+  Graphics 4000, Low, 1280×720, generated screenshots under ignored
+  `.vite/m03-check/`): no page errors or console errors. Visual inspection of
+  `500`, `3000`, `7000`, `9200`, `10000`, `15000` chase views: 500 m scene
+  matches the accepted M02 composition; 7 km and 15 km show dense forest;
+  9.2 km hairpin shows cut faces, guardrail and road; 10 km is the open summit
+  section. Water plane renders blue south of the climb; northern lagoon/sea
+  was NOT yet inspected at close range.
+- Streaming flush timings observed in browser `inspect()` (terrain + vegetation
+  + outcrops, cold jump, Low): 500 m ~0.9 s, 3 km ~1.7 s, 7 km ~4.8–5.0 s,
+  9.2 km ~2.9 s, 10 km ~6.7–7.0 s, 15 km ~4.1 s. Dev page ready in ~6.2–6.3 s.
+- Low moving-pilot quick benchmark (10 s from 500 m, 1280×720, HD 4000):
+  **47.1 average FPS, 13.0 FPS 1% low, 66.9 ms p99, 289 draw calls,
+  461,695 triangles, 28 textures, 261 geometries, 105.9 m travelled**.
+  Initial 8 s run: 46.2 average FPS, 14.1 1% low. These are below the Low
+  1% low 20+ / sustained target; 50–67 ms frames recur during streaming and
+  even with idle streaming (`pending 0`, `queued false`), so responsiveness
+  work remains. Medium/High FPS not measured.
+- Draw-call/triangle snapshots elsewhere (Low, static inspect): 3 km 153 calls
+  / 286k tris; 7 km 285 / 342–392k; 9.2 km 191 / 244k; 10 km 323–326 / 382–389k;
+  15 km 296 / 380k.
+- Water map Node fallback builds in ~130 ms; no raster water asset is added.
+
+Known defects / limitations from this checkpoint:
+
+- Terrain full-route mesh clearance is tested at 500 m for all presets and
+  terrain heights at 20 m steps full route; rendered mesh clearance was not
+  re-raycast at every station/preset.
+- Far chunks overlap outside the active detail square; at the square frontier
+  near the road, 64 m far interpolation can differ from adjacent high-resolution
+  detail tile edges (mitigated by 8 m skirts and the far fragment discard,
+  not eliminated). Seam near-road at frontier not inspected visually.
+- Vegetation blocks outside loaded terrain use `route.terrainHeight` fallback;
+  far mesh vs plant-height mismatch can sink/raise far impostors slightly.
+  Canopy shading (`ground.shade`) is baked only into currently loaded terrain
+  tiles; reloaded tiles lose baked plant occlusion. Understory RNG is
+  per-station/per-entry, so first-3 km plant positions are not byte-identical to
+  M02 (density/style preserved).
+- Full `npm.cmd test` still fails baseline simulation tests expecting a 3 km
+  route and southbound autopilot stop near 13,133.8 m; not addressed here.
+  Browser tests still hardcode 3 km inspections/finish notice and were not
+  updated or run. Preview smoke, Start-Drive.cmd, full 19.8 km traversal,
+  memory-growth and camera-clearance checks not run.
+- Streaming active-square transitions and culling can coincide with 50–67 ms
+  frames; no hitch-free guarantee yet. Initial `inspect`/jump flush blocks the
+  main thread for roughly 1–7 s depending on location and preset.
+- Step 3 identity work is not done: road-materials still has the untapered
+  right-edge GLSL formula and 3 km `roadShade` windows; legacy finish sign at
+  ~2967 m and hardcoded lookout walls/stall remain; no summit Hải Vân Quan,
+  Lăng Cô approach identity, km markers, extra cafés, railway cues, contextual
+  signs, northern distant land/city, or full-route vegetation species tuning.
+- Step 4 vehicle/camera/audio refinement and measured handling tests are not
+  done; UI still says 3 km / southern ascent / lookout.
+- Summit 475 m vs real ~500 m pass has not been re-audited against the SRTM
+  samples since handover.
 
 ## Step 1 checkpoint — land/water and nearest-road model
 

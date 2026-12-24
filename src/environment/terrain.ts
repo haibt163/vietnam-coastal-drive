@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { isOpenVista } from '../route';
 import type { Route } from '../route';
 import type { Quality } from '../quality';
 import { southernAuthoredCoastX } from '../geography';
@@ -12,21 +12,32 @@ export interface TerrainTile {
   z: number;
 }
 
+export interface PlantingSurface {
+  height(x: number, z: number, fallback: number | (() => number)): number;
+  hasTile(x: number, z: number): boolean;
+  shade(x: number, z: number, radius: number, strength: number): void;
+  sync(): void;
+}
+
 const TILE = 128;
 
 // Match the actual rendered triangles on the fine road corridor. The analytic
 // profile alone can leave grass suspended between samples on a steep cut.
-export function plantingSurface(tiles: TerrainTile[]) {
+export function plantingSurface(tiles: TerrainTile[]): PlantingSurface {
   const grid = new Map<string, TerrainTile>();
-  for (const tile of tiles) {
-    if (tile.resolution) grid.set(tile.mesh.position.x + ',' + tile.mesh.position.z, tile);
+  function sync() {
+    grid.clear();
+    for (const tile of tiles) {
+      if (tile.resolution) grid.set(tile.mesh.position.x + ',' + tile.mesh.position.z, tile);
+    }
   }
+  sync();
   function tileAt(x: number, z: number) {
     return grid.get(Math.floor(x / TILE) * TILE + ',' + Math.floor(z / TILE) * TILE);
   }
-  function height(x: number, z: number, fallback: number) {
+  function height(x: number, z: number, fallback: number | (() => number)) {
     const tile = tileAt(x, z);
-    if (!tile?.resolution) return fallback;
+    if (!tile?.resolution) return typeof fallback === 'function' ? fallback() : fallback;
     const { mesh, resolution: n } = tile;
     const u = (x - mesh.position.x) * n / TILE, v = (z - mesh.position.z) * n / TILE;
     const i = Math.floor(u), j = Math.floor(v), a = j * (n + 1) + i;
@@ -59,7 +70,10 @@ export function plantingSurface(tiles: TerrainTile[]) {
       }
     }
   }
-  return { height, shade };
+  function hasTile(x: number, z: number) {
+    return Boolean(tileAt(x, z)?.resolution);
+  }
+  return { height, hasTile, shade, sync };
 }
 
 function hash(x: number, z: number) {
@@ -169,204 +183,117 @@ export function canopyTexture() {
 }
 
 function tileResolution(distance: number, quality: Quality) {
-  // Even LOW retains the road-critical 2 m mesh. A 4 m cell can bridge
-  // a steep cut slope and visibly intersect the asphalt near a bend.
+  // Retain the road-critical 2 m mesh only around the actual road corridor.
+  // Farther hillside tiles can use a coarser grid; the far mesh fills the rest.
   if (distance < 106) return 64;
-  if (distance < 139) return quality === 'low' ? 32 : 64;
-  if (distance < 330) return 16;
-  if (distance < 900) return 8;
+  if (distance < 139) return quality === 'low' ? 16 : 32;
+  if (distance < 330) return quality === 'low' ? 8 : 16;
+  if (distance < 900) return quality === 'low' ? 4 : 8;
   return 4;
 }
 
-interface GridTile {
+export interface TerrainStats {
+  detail: number;
+  far: number;
+  outcrops: number;
+  pending: number;
+  queued: boolean;
+}
+
+export interface TerrainSystem {
+  tiles: TerrainTile[];
+  surface: PlantingSurface;
+  update(position: THREE.Vector3, budgetMs?: number): void;
+  flush(position?: THREE.Vector3): void;
+  dispose(): void;
+  isAreaReady(x0: number, z0: number, x1: number, z1: number): boolean;
+  stats(): TerrainStats;
+}
+
+interface TileInfo {
+  key: string;
+  tx: number;
+  tz: number;
   x: number;
   z: number;
-  resolution: number;
+  res: number;
+  nearRoad: boolean;
 }
 
-export function createTerrain(group: THREE.Group, route: Route, quality: Quality, canopyMap = canopyTexture()) {
-  const tiles: TerrainTile[] = [];
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minZ = Infinity;
-  let maxZ = -Infinity;
-  for (let d = 0; d <= route.length; d += 20) {
-    const p = route.sample(d);
-    minX = Math.min(minX, p.x);
-    maxX = Math.max(maxX, p.x);
-    minZ = Math.min(minZ, p.z);
-    maxZ = Math.max(maxZ, p.z);
-  }
-  const { material, outcropMaterial } = createTerrainMaterials(quality, canopyMap);
-  const grid = new Map<string, GridTile>();
-  const coarse = new Map<string, { x: number; z: number; geometries: THREE.BufferGeometry[] }>();
-  const startX = Math.floor((minX - 1800) / TILE) * TILE;
-  const endX = Math.ceil((maxX + 750) / TILE) * TILE;
-  const startZ = Math.floor((minZ - 2600) / TILE) * TILE;
-  const endZ = Math.ceil((maxZ + 1900) / TILE) * TILE;
-  const key = (x: number, z: number) => x + ',' + z;
-
-  for (let z = startZ; z < endZ; z += TILE) {
-    for (let x = startX; x < endX; x += TILE) {
-      // Include every tile that contains land or the road causeway corridor.
-      // A tile fully inside ocean or lagoon away from the road is skipped.
-      const samples: [number, number][] = [
-        [x + TILE / 2, z + TILE / 2], [x + 2, z + 2],
-        [x + TILE - 2, z + 2], [x + 2, z + TILE - 2], [x + TILE - 2, z + TILE - 2],
-      ];
-      const hasLand = samples.some(([sx, sz]) => route.isLand(sx, sz));
-      const nearest = route.nearest(x + TILE / 2, z + TILE / 2);
-      const distance = Math.hypot(x + TILE / 2 - nearest.point.x, z + TILE / 2 - nearest.point.z);
-      if (!hasLand && distance > TILE * 1.1) continue;
-      grid.set(key(x, z), { x, z, resolution: tileResolution(distance, quality) });
-    }
-  }
-
-  function edgeHeight(x: number, z: number, tile: GridTile, i: number, j: number) {
-    let resolution = tile.resolution;
-    let alongX = false;
-    if (i === 0 || i === tile.resolution) {
-      const neighbor = grid.get(key(tile.x + (i === 0 ? -TILE : TILE), tile.z));
-      resolution = Math.min(resolution, neighbor?.resolution ?? resolution);
-    } else if (j === 0 || j === tile.resolution) {
-      const neighbor = grid.get(key(tile.x, tile.z + (j === 0 ? -TILE : TILE)));
-      resolution = Math.min(resolution, neighbor?.resolution ?? resolution);
-      alongX = true;
-    }
-    if (resolution === tile.resolution) return route.terrainHeight(x, z);
-    const step = TILE / resolution;
-    const value = alongX ? x : z;
-    const a = Math.floor(value / step) * step;
-    const b = a + step;
-    const start = alongX ? route.terrainHeight(a, z) : route.terrainHeight(x, a);
-    const end = alongX ? route.terrainHeight(b, z) : route.terrainHeight(x, b);
-    return THREE.MathUtils.lerp(start, end, (value - a) / step);
-  }
-
-  for (const tile of grid.values()) {
-    const n = tile.resolution;
-    const step = TILE / n;
-    const positions = new Float32Array((n + 1) ** 2 * 3);
-    const colors = new Float32Array(positions.length);
-    const uvs = new Float32Array((n + 1) ** 2 * 2);
-    const weights = new Float32Array((n + 1) ** 2 * 4);
-    let highest = -Infinity;
-    for (let j = 0; j <= n; j++) {
-      for (let i = 0; i <= n; i++) {
-        const x = tile.x + step * i;
-        const z = tile.z + step * j;
-        const index = j * (n + 1) + i;
-        const y = Math.max(-12, edgeHeight(x, z, tile, i, j));
-        highest = Math.max(highest, y);
-        positions.set([step * i, y, step * j], index * 3);
-        uvs.set([x, z], index * 2);
-      }
-    }
-    if (highest < -0.1) continue;
-    const indices: number[] = [];
-    for (let j = 0; j < n; j++) {
-      for (let i = 0; i < n; i++) {
-        const a = j * (n + 1) + i;
-        const b = a + 1;
-        const c = a + n + 1;
-        const d = c + 1;
-        indices.push(a, c, b, b, c, d);
-      }
-    }
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-    geometry.setIndex(indices);
-    geometry.computeVertexNormals();
-    const normals = geometry.getAttribute('normal');
-    for (let j = 0; j <= n; j++) {
-      for (let i = 0; i <= n; i++) {
-        const index = j * (n + 1) + i;
-        const x = tile.x + i * step;
-        const z = tile.z + j * step;
-        const y = positions[index * 3 + 1];
-        const ny = Math.max(0.06, normals.getY(index));
-        const slope = Math.sqrt(Math.max(0, 1 - ny * ny)) / ny;
-        const mottling = noise(x / 26, z / 31) * 0.66 + noise(x / 7 + 18, z / 8) * 0.34;
-        const organic = noise(x / 14 + 8, z / 19) * 0.64 + noise(x / 4, z / 4) * 0.36;
-        const shoreDist = route.shoreDistance(x, z);
-        const shore = 1 - THREE.MathUtils.smoothstep(y, 2, 9.5);
-        let soil = THREE.MathUtils.smoothstep(organic, 0.28, 0.78) * 0.30;
-        let litter = 0.58 + organic * 0.32;
-        let canopy = (1 - shore) * 0.95;
-        let exposed = terrainRockExposure(x, z, slope);
-        if (n >= 16) {
-          const near = route.nearest(x, z);
-          const distance = Math.hypot(x - near.point.x, z - near.point.z);
-          const uphill = near.offset < 0;
-          const edge = uphill ? 4 : route.rightEdge(near.distance);
-          const verge = 1 - THREE.MathUtils.smoothstep(distance, edge + 2.0, edge + 12.0);
-          soil = Math.max(soil, verge * (0.76 + mottling * 0.24));
-          litter *= 1 - verge * 0.95;
-          exposed = terrainRockExposure(x, z, slope, distance, near.offset);
-          const openVista = near.distance < 510 || (near.distance > 1200 && near.distance < 2070) || near.distance > 2560;
-          canopy *= THREE.MathUtils.smoothstep(distance, 30, 155) * (uphill || !openVista ? 1 : 0.78);
-          // Understorey on the inland side uses dead leaves, soil and darker
-          // green patches rather than a uniformly grassy slope.
-          if (uphill) {
-            soil = Math.max(soil, THREE.MathUtils.smoothstep(organic, 0.30, 0.72) * 0.41 * (1 - verge));
-          }
-          // A patchy transition gives steep moist cuts dark green colonies
-          // of moss above the exposed rock and eroded dirt.
-          exposed *= 0.72 + organic * 0.28;
-        }
-        soil = Math.max(soil, shore);
-        litter *= 1 - shore;
-        canopy *= 1 - Math.max(exposed * 0.36, shore);
-        exposed = Math.max(exposed, shore * THREE.MathUtils.smoothstep(slope, 0.42, 1.40) * 0.64);
-        // Macro albedo and shallow occlusion remain baked into vertices on
-        // the Low preset, independent of dynamic shadow maps.
-        const shade = 0.72 + 0.46 * mottling;
-        const damp = 1 - 0.17 * (1 - THREE.MathUtils.smoothstep(shoreDist, 0, 3.5));
-        colors.set([shade * damp, (shade + 0.025 * (1 - soil)) * damp, shade * 0.97 * damp], index * 3);
-        weights.set([exposed, soil, litter, canopy], index * 4);
-      }
-    }
-    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    geometry.setAttribute('surfaceWeights', new THREE.BufferAttribute(weights, 4));
-    geometry.computeBoundingSphere();
-    if (n < 32) {
-      const size = TILE * 4;
-      const bx = Math.floor(tile.x / size) * size;
-      const bz = Math.floor(tile.z / size) * size;
-      const id = key(bx, bz);
-      let bin = coarse.get(id);
-      if (!bin) {
-        bin = { x: bx, z: bz, geometries: [] };
-        coarse.set(id, bin);
-      }
-      geometry.translate(tile.x - bx, 0, tile.z - bz);
-      bin.geometries.push(geometry);
-      continue;
-    }
-    const mesh = new THREE.Mesh(geometry, material);
-    mesh.position.set(tile.x, 0, tile.z);
-    mesh.receiveShadow = true;
-    group.add(mesh);
-    tiles.push({ mesh, resolution: n, x: tile.x + TILE / 2, z: tile.z + TILE / 2 });
-  }
-  for (const bin of coarse.values()) {
-    const geometry = mergeGeometries(bin.geometries, false);
-    for (const source of bin.geometries) source.dispose();
-    const mesh = new THREE.Mesh(geometry, material);
-    mesh.position.set(bin.x, 0, bin.z);
-    mesh.receiveShadow = true;
-    group.add(mesh);
-    tiles.push({ mesh, x: bin.x + TILE * 2, z: bin.z + TILE * 2 });
-  }
-  createRockOutcrops(group, route, outcropMaterial, plantingSurface(tiles));
-  return tiles;
+interface FarInfo {
+  key: string;
+  cx: number;
+  cz: number;
+  x: number;
+  z: number;
 }
 
-function createRockOutcrops(group: THREE.Group, route: Route, material: THREE.MeshStandardMaterial,
-  ground: ReturnType<typeof plantingSurface>) {
-  // Rounded, jointed outcrops are individually scaled and partially sunk into
-  // the ground, so their base follows the cut even on steep terrain.
+interface PendingJob {
+  kind: 'detail' | 'far' | 'outcrop';
+  key: string;
+  dist: number;
+  info?: TileInfo;
+  far?: FarInfo;
+  bin?: number;
+}
+
+type TerrainMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
+
+interface ActiveJob {
+  pending: PendingJob;
+  generator?: Generator<void, TerrainMesh | null, void>;
+}
+
+const FAR_TILE = 1024;
+const FAR_SEG = 16;
+const FAR_STEP = FAR_TILE / FAR_SEG; // 64 m, aligned with outer detail edges
+const FAR_DROP = 0.08;
+const SKIRT_DROP = 8;
+
+function writeSurfaceColors(route: Route, x: number, z: number, y: number, normalY: number,
+  detailed: boolean, colors: Float32Array, weights: Float32Array, index: number) {
+  const ny = Math.max(0.06, normalY);
+  const slope = Math.sqrt(Math.max(0, 1 - ny * ny)) / ny;
+  const mottling = noise(x / 26, z / 31) * 0.66 + noise(x / 7 + 18, z / 8) * 0.34;
+  const organic = noise(x / 14 + 8, z / 19) * 0.64 + noise(x / 4, z / 4) * 0.36;
+  const shoreDist = route.shoreDistance(x, z);
+  const shore = 1 - THREE.MathUtils.smoothstep(y, 2, 9.5);
+  let soil = THREE.MathUtils.smoothstep(organic, 0.28, 0.78) * 0.30;
+  let litter = 0.58 + organic * 0.32;
+  let canopy = (1 - shore) * 0.95;
+  let exposed = terrainRockExposure(x, z, slope);
+  if (detailed) {
+    const near = route.nearest(x, z);
+    const distance = Math.hypot(x - near.point.x, z - near.point.z);
+    const uphill = near.offset < 0;
+    const edge = uphill ? 4 : route.rightEdge(near.distance);
+    const verge = 1 - THREE.MathUtils.smoothstep(distance, edge + 2.0, edge + 12.0);
+    soil = Math.max(soil, verge * (0.76 + mottling * 0.24));
+    litter *= 1 - verge * 0.95;
+    exposed = terrainRockExposure(x, z, slope, distance, near.offset);
+    const openVista = isOpenVista(near.distance);
+    canopy *= THREE.MathUtils.smoothstep(distance, 30, 155) * (uphill || !openVista ? 1 : 0.78);
+    if (uphill) {
+      soil = Math.max(soil, THREE.MathUtils.smoothstep(organic, 0.30, 0.72) * 0.41 * (1 - verge));
+    }
+    exposed *= 0.72 + organic * 0.28;
+  }
+  soil = Math.max(soil, shore);
+  litter *= 1 - shore;
+  canopy *= 1 - Math.max(exposed * 0.36, shore);
+  exposed = Math.max(exposed, shore * THREE.MathUtils.smoothstep(slope, 0.42, 1.40) * 0.64);
+  const shade = 0.72 + 0.46 * mottling;
+  const damp = 1 - 0.17 * (1 - THREE.MathUtils.smoothstep(shoreDist, 0, 3.5));
+  colors[index * 3] = shade * damp;
+  colors[index * 3 + 1] = (shade + 0.025 * (1 - soil)) * damp;
+  colors[index * 3 + 2] = shade * 0.97 * damp;
+  weights[index * 4] = exposed;
+  weights[index * 4 + 1] = soil;
+  weights[index * 4 + 2] = litter;
+  weights[index * 4 + 3] = canopy;
+}
+
+function outcropGeometry() {
   const geometry = new THREE.IcosahedronGeometry(1, 2);
   const positions = geometry.getAttribute('position');
   const colors = new Float32Array(positions.count * 3);
@@ -385,28 +312,314 @@ function createRockOutcrops(group: THREE.Group, route: Route, material: THREE.Me
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geometry.computeVertexNormals();
   geometry.computeBoundingSphere();
-  const random = seededRandom(91877);
-  const transform = new THREE.Object3D();
-  for (let start = 0; start < route.length; start += 192) {
+  return geometry;
+}
+
+export function createTerrain(group: THREE.Group, route: Route, quality: Quality, canopyMap = canopyTexture()): TerrainSystem {
+  const { material, outcropMaterial } = createTerrainMaterials(quality, canopyMap);
+  const detailRect = { value: new THREE.Vector4(1e9, 1e9, -1e9, -1e9) };
+  const farMaterial = material.clone();
+  const compileBase = material.onBeforeCompile;
+  const compileFar: typeof material.onBeforeCompile = (shader, renderer) => {
+    compileBase.call(material, shader, renderer);
+    shader.uniforms.uDetailRect = detailRect;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>
+        uniform vec4 uDetailRect;
+        varying vec2 vTerrainLogical;`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vec4 terrainFarWorld = modelMatrix * vec4(transformed, 1.0);
+        vTerrainLogical = vec2(-terrainFarWorld.x, terrainFarWorld.z);`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+        uniform vec4 uDetailRect;
+        varying vec2 vTerrainLogical;`)
+      .replace('void main() {', `void main() {
+        if (vTerrainLogical.x > uDetailRect.x && vTerrainLogical.x < uDetailRect.z &&
+            vTerrainLogical.y > uDetailRect.y && vTerrainLogical.y < uDetailRect.w) discard;`);
+  };
+  farMaterial.onBeforeCompile = compileFar;
+  farMaterial.customProgramCacheKey = () => 'terrain-far-' + quality;
+  const tiles: TerrainTile[] = [];
+  const surface = plantingSurface(tiles);
+  const detailMeshes = new Map<string, { info: TileInfo; mesh: THREE.Mesh }>();
+  const farMeshes = new Map<string, THREE.Mesh>();
+  const outcropMeshes = new Map<number, THREE.InstancedMesh>();
+  const detailCache = new Map<string, TileInfo | null>();
+  const farCache = new Map<string, FarInfo | null>();
+  const edgeCache = new Map<string, number>();
+  const detailHalfTiles = quality === 'high' ? 4 : 3;
+  const detailExtent = (detailHalfTiles + 0.5) * TILE;
+  const farRadius = quality === 'low' ? 3200 : quality === 'medium' ? 3600 : 4200;
+  const retainFar = farRadius + 600;
+  const detailX0 = -9000, detailX1 = 3500, detailZ0 = -3000, detailZ1 = 15500;
+  const sharedOutcropGeometry = outcropGeometry();
+
+  function detailBaseInfo(tx: number, tz: number): TileInfo | null {
+    const key = tx + ',' + tz;
+    const cached = detailCache.get(key);
+    if (cached !== undefined) return cached;
+    const x = tx * TILE, z = tz * TILE;
+    if (x + TILE < detailX0 + 1 || x > detailX1 - 1 || z + TILE < detailZ0 + 1 || z > detailZ1 - 1) {
+      detailCache.set(key, null);
+      return null;
+    }
+    let anyLand = false;
+    for (let j = 0; j < 3 && !anyLand; j++) {
+      for (let i = 0; i < 3 && !anyLand; i++) {
+        if (route.isLand(x + (i + 0.5) * TILE / 3, z + (j + 0.5) * TILE / 3)) anyLand = true;
+      }
+    }
+    const cx = x + TILE / 2, cz = z + TILE / 2;
+    const nearest = route.nearest(cx, cz);
+    const distance = Math.hypot(cx - nearest.point.x, cz - nearest.point.z);
+    if (!anyLand && distance > TILE * 1.1) {
+      detailCache.set(key, null);
+      return null;
+    }
+    const info: TileInfo = { key, tx, tz, x, z, res: tileResolution(distance, quality), nearRoad: distance < 170 };
+    detailCache.set(key, info);
+    return info;
+  }
+
+  function farBaseInfo(cx: number, cz: number): FarInfo | null {
+    const key = cx + ',' + cz;
+    const cached = farCache.get(key);
+    if (cached !== undefined) return cached;
+    const x = cx * FAR_TILE, z = cz * FAR_TILE;
+    if (x + FAR_TILE < detailX0 - 256 || x > detailX1 + 256 || z + FAR_TILE < detailZ0 - 256 || z > detailZ1 + 256) {
+      farCache.set(key, null);
+      return null;
+    }
+    let anyLand = false;
+    for (let j = 0; j < 5 && !anyLand; j++) {
+      for (let i = 0; i < 5 && !anyLand; i++) {
+        if (route.isLand(x + i * FAR_TILE / 4, z + j * FAR_TILE / 4)) anyLand = true;
+      }
+    }
+    if (!anyLand) {
+      const near = route.nearest(x + FAR_TILE / 2, z + FAR_TILE / 2);
+      if (Math.hypot(x + FAR_TILE / 2 - near.point.x, z + FAR_TILE / 2 - near.point.z) > FAR_TILE * 0.85) {
+        farCache.set(key, null);
+        return null;
+      }
+    }
+    const info: FarInfo = { key, cx, cz, x, z };
+    farCache.set(key, info);
+    return info;
+  }
+
+  function edgeResolution(info: TileInfo, side: number): number {
+    const cacheKey = info.key + ':' + side;
+    const cached = edgeCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    let mx: number, mz: number, ntx: number, ntz: number;
+    if (side === 0) { mx = info.x; mz = info.z + TILE / 2; ntx = info.tx - 1; ntz = info.tz; }
+    else if (side === 1) { mx = info.x + TILE; mz = info.z + TILE / 2; ntx = info.tx + 1; ntz = info.tz; }
+    else if (side === 2) { mx = info.x + TILE / 2; mz = info.z; ntx = info.tx; ntz = info.tz - 1; }
+    else { mx = info.x + TILE / 2; mz = info.z + TILE; ntx = info.tx; ntz = info.tz + 1; }
+    const near = route.nearest(mx, mz);
+    const nearRoad = Math.hypot(mx - near.point.x, mz - near.point.z) < 115;
+    const neighbor = detailBaseInfo(ntx, ntz);
+    // Non-road boundaries sit on the 64 m far-mesh grid; near-road boundaries
+    // keep the shared high resolution so cuts cannot cross a seam.
+    const res = nearRoad ? Math.max(2, Math.min(info.res, neighbor ? neighbor.res : 4)) : 2;
+    edgeCache.set(cacheKey, res);
+    return res;
+  }
+
+  function edgeHeight(info: TileInfo, side: number, x: number, z: number) {
+    const res = edgeResolution(info, side);
+    const step = TILE / res;
+    if (side === 0 || side === 1) {
+      const a = Math.floor(z / step) * step;
+      const start = route.terrainHeight(x, a), end = route.terrainHeight(x, a + step);
+      return THREE.MathUtils.lerp(start, end, (z - a) / step);
+    }
+    const a = Math.floor(x / step) * step;
+    const start = route.terrainHeight(a, z), end = route.terrainHeight(a + step, z);
+    return THREE.MathUtils.lerp(start, end, (x - a) / step);
+  }
+
+  function* buildDetailMesh(info: TileInfo): Generator<void, TerrainMesh, void> {
+    const n = info.res;
+    const stride = n + 1;
+    const step = TILE / n;
+    const gridVerts = stride * stride;
+    const boundary: number[] = [];
+    for (let i = 0; i < n; i++) boundary.push(i);
+    for (let j = 0; j < n; j++) boundary.push(j * stride + n);
+    for (let i = n; i > 0; i--) boundary.push(n * stride + i);
+    for (let j = n; j > 0; j--) boundary.push(j * stride);
+    const skirtCount = boundary.length;
+    const totalVerts = gridVerts + skirtCount;
+    const positions = new Float32Array(totalVerts * 3);
+    const uvs = new Float32Array(totalVerts * 2);
+    const colors = new Float32Array(totalVerts * 3);
+    const weights = new Float32Array(totalVerts * 4);
+    const indices: number[] = [];
+    for (let j = 0; j <= n; j++) {
+      for (let i = 0; i <= n; i++) {
+        const x = info.x + step * i, z = info.z + step * j;
+        let y: number;
+        if (i === 0) y = edgeHeight(info, 0, x, z);
+        else if (i === n) y = edgeHeight(info, 1, x, z);
+        else if (j === 0) y = edgeHeight(info, 2, x, z);
+        else if (j === n) y = edgeHeight(info, 3, x, z);
+        else y = route.terrainHeight(x, z);
+        y = Math.max(-12, y);
+        const index = j * stride + i;
+        positions[index * 3] = step * i;
+        positions[index * 3 + 1] = y;
+        positions[index * 3 + 2] = step * j;
+        uvs[index * 2] = x;
+        uvs[index * 2 + 1] = z;
+      }
+      if (n >= 32 || j % 4 === 0) yield;
+    }
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        const a = j * stride + i, b = a + 1, c = a + stride, d = c + 1;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+    // Outer skirts hide any seam between high-resolution detail tiles and
+    // the coarse far mesh while a frontier tile is loading.
+    for (let k = 0; k < skirtCount; k++) {
+      const src = boundary[k];
+      const dst = gridVerts + k;
+      positions[dst * 3] = positions[src * 3];
+      positions[dst * 3 + 1] = positions[src * 3 + 1] - SKIRT_DROP;
+      positions[dst * 3 + 2] = positions[src * 3 + 2];
+      uvs[dst * 2] = uvs[src * 2];
+      uvs[dst * 2 + 1] = uvs[src * 2 + 1];
+    }
+    for (let k = 0; k < skirtCount; k++) {
+      const next = (k + 1) % skirtCount;
+      const a = boundary[k], b = boundary[next];
+      const da = gridVerts + k, db = gridVerts + next;
+      indices.push(a, b, da, b, db, da);
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    const normals = geometry.getAttribute('normal');
+    for (let j = 0; j <= n; j++) {
+      for (let i = 0; i <= n; i++) {
+        const index = j * stride + i;
+        const x = info.x + step * i, z = info.z + step * j;
+        writeSurfaceColors(route, x, z, positions[index * 3 + 1], normals.getY(index), info.nearRoad,
+          colors, weights, index);
+      }
+      if (info.nearRoad && (n >= 32 || j % 4 === 0)) yield;
+    }
+    for (let k = 0; k < skirtCount; k++) {
+      const src = boundary[k], dst = gridVerts + k;
+      colors[dst * 3] = colors[src * 3];
+      colors[dst * 3 + 1] = colors[src * 3 + 1];
+      colors[dst * 3 + 2] = colors[src * 3 + 2];
+      weights[dst * 4] = weights[src * 4];
+      weights[dst * 4 + 1] = weights[src * 4 + 1];
+      weights[dst * 4 + 2] = weights[src * 4 + 2];
+      weights[dst * 4 + 3] = weights[src * 4 + 3];
+    }
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geometry.setAttribute('surfaceWeights', new THREE.BufferAttribute(weights, 4));
+    geometry.computeBoundingSphere();
+    const mesh: TerrainMesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(info.x, 0, info.z);
+    mesh.receiveShadow = true;
+    mesh.name = 'Detailed terrain tile';
+    return mesh;
+  }
+
+  function* buildFarMesh(info: FarInfo): Generator<void, TerrainMesh, void> {
+    const stride = FAR_SEG + 1;
+    const count = stride * stride;
+    const positions = new Float32Array(count * 3);
+    const uvs = new Float32Array(count * 2);
+    const colors = new Float32Array(count * 3);
+    const weights = new Float32Array(count * 4);
+    const indices: number[] = [];
+    for (let j = 0; j < stride; j++) {
+      for (let i = 0; i < stride; i++) {
+        const x = info.x + i * FAR_STEP, z = info.z + j * FAR_STEP;
+        const y = Math.max(-14, route.terrainHeight(x, z)) - FAR_DROP;
+        const index = j * stride + i;
+        positions[index * 3] = FAR_STEP * i;
+        positions[index * 3 + 1] = y;
+        positions[index * 3 + 2] = FAR_STEP * j;
+        uvs[index * 2] = x;
+        uvs[index * 2 + 1] = z;
+      }
+      yield;
+    }
+    for (let j = 0; j < FAR_SEG; j++) {
+      for (let i = 0; i < FAR_SEG; i++) {
+        const a = j * stride + i, b = a + 1, c = a + stride, d = c + 1;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    const normals = geometry.getAttribute('normal');
+    const centerX = info.x + FAR_TILE / 2, centerZ = info.z + FAR_TILE / 2;
+    const centerNearest = route.nearest(centerX, centerZ);
+    const detailed = Math.hypot(centerX - centerNearest.point.x, centerZ - centerNearest.point.z) < 170;
+    for (let j = 0; j < stride; j++) {
+      for (let i = 0; i < stride; i++) {
+        const index = j * stride + i;
+        const x = info.x + i * FAR_STEP, z = info.z + j * FAR_STEP;
+        writeSurfaceColors(route, x, z, positions[index * 3 + 1], normals.getY(index), detailed, colors, weights, index);
+      }
+      if (j % 2 === 0) yield;
+    }
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geometry.setAttribute('surfaceWeights', new THREE.BufferAttribute(weights, 4));
+    geometry.computeBoundingSphere();
+    const mesh: TerrainMesh = new THREE.Mesh(geometry, farMaterial as THREE.MeshStandardMaterial);
+    mesh.position.set(info.x, 0, info.z);
+    mesh.receiveShadow = true;
+    mesh.name = 'Far terrain chunk';
+    return mesh;
+  }
+
+  const outcropBins = Math.ceil(route.length / 256);
+  const outcropCenters: { x: number; z: number }[] = [];
+  for (let bin = 0; bin < outcropBins; bin++) {
+    const p = route.sample(Math.min(route.length, (bin + 0.5) * 256));
+    outcropCenters.push({ x: p.x, z: p.z });
+  }
+
+  function buildOutcropChunk(bin: number): THREE.InstancedMesh | null {
+    const start = bin * 256;
+    const end = Math.min(route.length, start + 256);
+    const random = seededRandom(Math.imul(bin + 1, 7919) ^ 91877);
     const matrices: THREE.Matrix4[] = [];
-    const tint = new THREE.Color('#ffffff');
-    for (let s = start + 4; s < Math.min(start + 192, route.length - 12); s += 3.8 + random() * 4) {
+    const transform = new THREE.Object3D();
+    for (let s = start + 4; s < end - 4; s += 3.8 + random() * 4) {
       for (let piece = 0; piece < 2; piece++) {
         const p = route.at(s + random() * 3, -10.5 - random() * 9);
         const nearest = route.nearest(p.x, p.z);
         const distance = Math.hypot(p.x - nearest.point.x, p.z - nearest.point.z);
-        const gx = (route.terrainHeight(p.x + 1.5, p.z) - route.terrainHeight(p.x - 1.5, p.z)) / 3;
-        const gz = (route.terrainHeight(p.x, p.z + 1.5) - route.terrainHeight(p.x, p.z - 1.5)) / 3;
-        const exposure = terrainRockExposure(p.x, p.z, Math.hypot(gx, gz), distance, nearest.offset);
-        if (nearest.offset >= 0 || exposure < 0.38 || random() > exposure * 0.92) continue;
+        if (nearest.offset >= 0 || distance < 7.5) continue;
+        const y = surface.height(p.x, p.z, route.terrainHeight(p.x, p.z));
+        if (y < 2 || !route.isLand(p.x, p.z)) continue;
+        const gx = (surface.height(p.x + 1.5, p.z, y) - surface.height(p.x - 1.5, p.z, y)) / 3;
+        const gz = (surface.height(p.x, p.z + 1.5, y) - surface.height(p.x, p.z - 1.5, y)) / 3;
+        const slope = Math.hypot(gx, gz);
+        const exposure = terrainRockExposure(p.x, p.z, slope, distance, nearest.offset);
+        if (exposure < 0.38 || random() > exposure * 0.92) continue;
         const width = 0.8 + random() * 1.65;
         if (distance < 7.5 + width * 1.5) continue;
         const height = width * (0.35 + random() * 0.46);
-        const y = ground.height(p.x, p.z, route.terrainHeight(p.x, p.z));
-        if (y < 2 || !route.isLand(p.x, p.z)) continue;
-        // Keep the long axis along the cut. Local +Z descends towards the road.
-        const dip = Math.min(0.94, Math.atan(Math.hypot(gx, gz))) * (0.58 + random() * 0.28);
-        transform.position.set(p.x, y - height * 0.58, p.z);
+        const dip = Math.min(0.94, Math.atan(slope)) * (0.58 + random() * 0.28);
+        transform.position.set(p.x, y - height * 0.64, p.z);
         transform.rotation.set(dip, nearest.point.heading + Math.PI / 2 + random() * 0.36 - 0.18,
           random() * 0.34 - 0.17, 'YXZ');
         transform.scale.set(width * 1.48, height, width * (0.38 + random() * 0.24));
@@ -414,9 +627,10 @@ function createRockOutcrops(group: THREE.Group, route: Route, material: THREE.Me
         matrices.push(transform.matrix.clone());
       }
     }
-    if (!matrices.length) continue;
-    const mesh = new THREE.InstancedMesh(geometry, material, matrices.length);
+    if (!matrices.length) return null;
+    const mesh = new THREE.InstancedMesh(sharedOutcropGeometry, outcropMaterial, matrices.length);
     mesh.name = 'Weathered cliff outcrops';
+    const tint = new THREE.Color('#ffffff');
     matrices.forEach((matrix, index) => {
       mesh.setMatrixAt(index, matrix);
       const variation = 0.91 + random() * 0.15;
@@ -426,12 +640,287 @@ function createRockOutcrops(group: THREE.Group, route: Route, material: THREE.Me
     mesh.instanceMatrix.needsUpdate = true;
     mesh.computeBoundingSphere();
     mesh.receiveShadow = true;
+    return mesh;
+  }
+
+  interface TileRect { tx0: number; tz0: number; tx1: number; tz1: number }
+  const center = new THREE.Vector3(0, 0, 0);
+  let centerValid = false;
+  let activeJob: ActiveJob | null = null;
+  let pending = new Map<string, PendingJob>();
+  let pendingCenterX = Infinity, pendingCenterZ = Infinity;
+  let pendingDirty = true;
+  let activeRect: TileRect | null = null;
+  let targetRect: TileRect | null = null;
+
+  function inRect(tx: number, tz: number, rect: TileRect) {
+    return tx >= rect.tx0 && tx <= rect.tx1 && tz >= rect.tz0 && tz <= rect.tz1;
+  }
+  function sameRect(a: TileRect | null, b: TileRect | null) {
+    return a !== null && b !== null && a.tx0 === b.tx0 && a.tz0 === b.tz0 && a.tx1 === b.tx1 && a.tz1 === b.tz1;
+  }
+  function currentTargetRect(): TileRect {
+    const ctx = Math.floor(center.x / TILE), ctz = Math.floor(center.z / TILE);
+    return {
+      tx0: ctx - detailHalfTiles, tz0: ctz - detailHalfTiles,
+      tx1: ctx + detailHalfTiles, tz1: ctz + detailHalfTiles,
+    };
+  }
+  function applyActiveRect(rect: TileRect) {
+    activeRect = rect;
+    detailRect.value.set(rect.tx0 * TILE, rect.tz0 * TILE, (rect.tx1 + 1) * TILE, (rect.tz1 + 1) * TILE);
+    for (const [key, entry] of [...detailMeshes]) {
+      if (!inRect(entry.info.tx, entry.info.tz, rect)) removeDetailMesh(key);
+    }
+  }
+  function maybeSwitchRect() {
+    if (!targetRect) return false;
+    for (let tz = targetRect.tz0; tz <= targetRect.tz1; tz++) {
+      for (let tx = targetRect.tx0; tx <= targetRect.tx1; tx++) {
+        const info = detailBaseInfo(tx, tz);
+        if (info && !detailMeshes.has(info.key)) return false;
+      }
+    }
+    if (!sameRect(activeRect, targetRect)) {
+      applyActiveRect(targetRect);
+      return true;
+    }
+    return false;
+  }
+
+  function addDetailMesh(info: TileInfo, mesh: TerrainMesh) {
     group.add(mesh);
+    detailMeshes.set(info.key, { info, mesh });
+    tiles.push({ mesh, resolution: info.res, x: info.x + TILE / 2, z: info.z + TILE / 2 });
+    surface.sync();
   }
-  if (!group.children.some(child => child.name === 'Weathered cliff outcrops')) {
-    geometry.dispose();
-    material.dispose();
+
+  function removeDetailMesh(key: string) {
+    const entry = detailMeshes.get(key);
+    if (!entry) return;
+    group.remove(entry.mesh);
+    entry.mesh.geometry.dispose();
+    detailMeshes.delete(key);
+    const index = tiles.findIndex(tile => tile.mesh === entry.mesh);
+    if (index >= 0) tiles.splice(index, 1);
+    surface.sync();
   }
+
+  function removeFarMesh(key: string) {
+    const mesh = farMeshes.get(key);
+    if (!mesh) return;
+    group.remove(mesh);
+    mesh.geometry.dispose();
+    farMeshes.delete(key);
+  }
+
+  function removeOutcrop(bin: number) {
+    const mesh = outcropMeshes.get(bin);
+    if (!mesh) return;
+    group.remove(mesh);
+    mesh.dispose();
+    outcropMeshes.delete(bin);
+  }
+
+  function prune(radiusFar: number) {
+    for (const [key, mesh] of [...farMeshes]) {
+      const dist = Math.hypot(mesh.position.x + FAR_TILE / 2 - center.x, mesh.position.z + FAR_TILE / 2 - center.z);
+      if (dist > radiusFar) removeFarMesh(key);
+    }
+    for (const bin of [...outcropMeshes.keys()]) {
+      const c = outcropCenters[bin];
+      if (Math.hypot(c.x - center.x, c.z - center.z) > detailExtent + 210) removeOutcrop(bin);
+    }
+  }
+
+  function gatherWanted() {
+    if (!pendingDirty && Math.hypot(center.x - pendingCenterX, center.z - pendingCenterZ) < 8) return;
+    pendingDirty = false;
+    pendingCenterX = center.x;
+    pendingCenterZ = center.z;
+    pending = new Map();
+    targetRect = currentTargetRect();
+    for (let tz = targetRect.tz0; tz <= targetRect.tz1; tz++) {
+      for (let tx = targetRect.tx0; tx <= targetRect.tx1; tx++) {
+        const info = detailBaseInfo(tx, tz);
+        if (!info || detailMeshes.has(info.key)) continue;
+        const dist = Math.hypot(info.x + TILE / 2 - center.x, info.z + TILE / 2 - center.z);
+        pending.set('d:' + info.key, { kind: 'detail', key: 'd:' + info.key, dist, info });
+      }
+    }
+    const fx0 = Math.floor((center.x - farRadius) / FAR_TILE), fx1 = Math.floor((center.x + farRadius) / FAR_TILE);
+    const fz0 = Math.floor((center.z - farRadius) / FAR_TILE), fz1 = Math.floor((center.z + farRadius) / FAR_TILE);
+    for (let cz = fz0; cz <= fz1; cz++) {
+      for (let cx = fx0; cx <= fx1; cx++) {
+        const far = farBaseInfo(cx, cz);
+        if (!far) continue;
+        const dist = Math.hypot(far.x + FAR_TILE / 2 - center.x, far.z + FAR_TILE / 2 - center.z);
+        if (dist > farRadius || farMeshes.has(far.key)) continue;
+        pending.set('f:' + far.key, { kind: 'far', key: 'f:' + far.key, dist: dist + 180, far });
+      }
+    }
+    for (let bin = 0; bin < outcropBins; bin++) {
+      const c = outcropCenters[bin];
+      const dist = Math.hypot(c.x - center.x, c.z - center.z);
+      if (dist > detailExtent + 170 || outcropMeshes.has(bin)) continue;
+      pending.set('o:' + bin, { kind: 'outcrop', key: 'o:' + bin, dist: dist + 90, bin });
+    }
+  }
+
+  function pickNearest(): PendingJob | null {
+    let best: PendingJob | null = null;
+    for (const job of pending.values()) {
+      if (!best || job.dist < best.dist) best = job;
+    }
+    if (best) pending.delete(best.key);
+    return best;
+  }
+
+  function startJob(job: PendingJob): ActiveJob {
+    if (job.kind === 'detail') return { pending: job, generator: buildDetailMesh(job.info!) };
+    if (job.kind === 'far') return { pending: job, generator: buildFarMesh(job.far!) };
+    return { pending: job };
+  }
+
+  function finishOutcrop(job: PendingJob) {
+    const bin = job.bin!;
+    const mesh = buildOutcropChunk(bin);
+    if (mesh) {
+      group.add(mesh);
+      outcropMeshes.set(bin, mesh);
+    }
+  }
+
+  function advanceJob(deadline: number) {
+    while (performance.now() < deadline) {
+      if (!activeJob) {
+        const next = pickNearest();
+        if (!next) return false;
+        activeJob = startJob(next);
+      }
+      const job = activeJob;
+      if (job.pending.kind === 'outcrop') {
+        finishOutcrop(job.pending);
+        activeJob = null;
+        continue;
+      }
+      const step = job.generator!.next();
+      if (step.done) {
+        const mesh = step.value;
+        if (mesh) {
+          if (job.pending.kind === 'detail') addDetailMesh(job.pending.info!, mesh);
+          else {
+            group.add(mesh);
+            farMeshes.set(job.pending.far!.key, mesh);
+          }
+        }
+        activeJob = null;
+        maybeSwitchRect();
+      }
+    }
+    return true;
+  }
+
+  function completeAll() {
+    pendingDirty = true;
+    gatherWanted();
+    while (true) {
+      if (!activeJob) {
+        const next = pickNearest();
+        if (!next) break;
+        activeJob = startJob(next);
+      }
+      const job = activeJob;
+      if (job.pending.kind === 'outcrop') {
+        finishOutcrop(job.pending);
+        activeJob = null;
+        continue;
+      }
+      let step = job.generator!.next();
+      while (!step.done) step = job.generator!.next();
+      const mesh = step.value;
+      if (mesh) {
+        if (job.pending.kind === 'detail') addDetailMesh(job.pending.info!, mesh);
+        else {
+          group.add(mesh);
+          farMeshes.set(job.pending.far!.key, mesh);
+        }
+      }
+      activeJob = null;
+      if (maybeSwitchRect()) pendingDirty = true;
+      if (pendingDirty) { pendingDirty = false; pendingCenterX = Infinity; gatherWanted(); }
+    }
+    maybeSwitchRect();
+  }
+
+  function setCenter(position?: THREE.Vector3) {
+    if (!position) return;
+    const jump = centerValid ? Math.hypot(position.x - center.x, position.z - center.z) : Infinity;
+    center.copy(position);
+    centerValid = true;
+    if (jump > 120) {
+      activeJob = null;
+      pending.clear();
+      for (const key of [...detailMeshes.keys()]) removeDetailMesh(key);
+      activeRect = null;
+      targetRect = null;
+      detailRect.value.set(1e9, 1e9, -1e9, -1e9);
+      prune(retainFar);
+      pendingDirty = true;
+    }
+  }
+
+  return {
+    tiles,
+    surface,
+    update(position, budgetMs = 5) {
+      setCenter(position);
+      prune(retainFar);
+      gatherWanted();
+      const deadline = performance.now() + Math.max(0.5, budgetMs);
+      // Finish at most to the frame budget; one generator row is the quantum.
+      if (activeJob || pending.size) advanceJob(deadline);
+      maybeSwitchRect();
+    },
+    flush(position) {
+      setCenter(position);
+      prune(retainFar);
+      completeAll();
+      maybeSwitchRect();
+    },
+    dispose() {
+      activeJob = null;
+      pending.clear();
+      for (const key of [...detailMeshes.keys()]) removeDetailMesh(key);
+      for (const key of [...farMeshes.keys()]) removeFarMesh(key);
+      for (const bin of [...outcropMeshes.keys()]) removeOutcrop(bin);
+      sharedOutcropGeometry.dispose();
+      for (const texture of material.userData.terrainTextures ?? []) (texture as THREE.Texture).dispose();
+      if (material.map) material.map.dispose();
+      material.dispose();
+      farMaterial.dispose();
+      outcropMaterial.dispose();
+      tiles.length = 0;
+      surface.sync();
+    },
+    isAreaReady(x0, z0, x1, z1) {
+      const tx0 = Math.floor(x0 / TILE), tx1 = Math.floor((x1 - 1e-6) / TILE);
+      const tz0 = Math.floor(z0 / TILE), tz1 = Math.floor((z1 - 1e-6) / TILE);
+      for (let tz = tz0; tz <= tz1; tz++) {
+        for (let tx = tx0; tx <= tx1; tx++) {
+          const info = detailBaseInfo(tx, tz);
+          if (info && !detailMeshes.has(info.key)) return false;
+        }
+      }
+      return true;
+    },
+    stats() {
+      return {
+        detail: detailMeshes.size, far: farMeshes.size, outcrops: outcropMeshes.size,
+        pending: pending.size, queued: activeJob !== null,
+      };
+    },
+  };
 }
 
 // Broad distant landforms give the bay a layered, naturally uneven horizon.
