@@ -11,7 +11,7 @@ git clone --branch feature/m03-full-hai-van-pass https://github.com/haibt163/vie
 cd vietnam-coastal-drive
 ```
 
-On Windows, open `Start-Drive.cmd`. From a terminal on macOS or Linux, run `npm ci` and `npm run dev`. Open [the local drive](http://127.0.0.1:5173/), select **Start drive**, and keep the server running while you play. The [route viewer](http://127.0.0.1:5173/screenshots/m03/) has reference views and short clips.
+On Windows, open `Start-Drive.cmd`. From a terminal on macOS or Linux, run `npm ci` and `npm run dev`. Open the address Vite prints, usually [the local drive](http://127.0.0.1:5173/), select **Start drive**, and keep the server running while you play. The [route viewer](http://127.0.0.1:5173/screenshots/m03/) has reference views and short clips.
 
 | Keys | Action |
 | --- | --- |

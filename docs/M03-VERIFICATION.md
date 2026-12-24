@@ -56,3 +56,31 @@ I inspected the kilometre sweep, full-size views of the cut faces and hairpin, t
 Both clips were decoded with `ffprobe.exe`, inspected at sampled frames, and decoded through the viewer in Chrome. The 20.92 s summit clip has 582 frames and the 21.87 s descent clip has 613, both at 1280 × 720. They record moving gameplay at normal simulation speed. The recording pipeline affects its pacing figures, which are excluded from the performance table. [Local route viewer](http://127.0.0.1:5173/screenshots/m03/) · [Summit clip](../screenshots/m03/summit.webm) · [Lăng Cô clip](../screenshots/m03/lagoon.webm).
 
 The extension still has repeated canopy forms, some stretched textures on distant slopes, and simplified buildings and cabin surfaces. The rendered scenes remain recognizably procedural. The reviewed frames did not show a large road or water intersection. Consistent railway visibility, subtle foliage shimmer on other GPUs, and camera clearance from every off-centre driving line remain unverified.
+
+## Terrain residency correction
+
+**FAILED under the initial accelerated browser replay** — All three runs reached their destinations without contact. The first northbound run produced 56 frames without detailed ground under the car or camera. Sampled residency peaked at 282 detail tiles while coarse terrain briefly reached zero. A controlled test that allowed one mesh publication per update reproduced excess retention at 217 tiles.
+
+The correction keeps the displayed and incoming detail squares, prioritizes detail around the actual driver position, and fills nearby coarse terrain before speculative detail. The cap applies to stale work during rapid travel. Terrain geometry, asset detail, draw distance, and graphics settings remain the same. The controlled test passes on the corrected build.
+
+**Checkpoint evidence** — In the first corrected 8× northbound run, all 8,904 frames had detail under the car and camera. Sampled detail peak fell from 282 to 96, and sampled coarse terrain stayed at or above 19 chunks. The corrected southbound run completed without contact, with 19 frames missing detailed ground under the car beginning at 10,828.06 m and continuous camera detail. The repeat northbound result and a 1× check of the southbound location are pending.
+
+**VERIFIED** — On the corrected build `npm.cmd run typecheck`, `npm.cmd test` (25/25) and `npm.cmd run build` passed. The build's 692.71 kB main JS bundle is 202.36 kB gzip and still triggers Vite's size warning. `Get-FileHash` matched all 15 production image files to `public/`. The benchmark traces above retain the measured pre-residency-correction build and the Owner's recorded decision.
+
+**VERIFIED** — The corrected source passed `npm.cmd run test:browser` again (2/2 in 2.8 minutes), `node.exe tools/verify-preview.mjs`, and `node.exe --import tsx tools/verify-route-surface.ts`. The production preview again loaded 15 images and reported zero errors. The repeated terrain probe measured the same 0.177–0.453 m range over all 178,596 samples. Newly rendered hairpin and lagoon frames retained the reviewed composition.
+
+## Reproduce the captures
+
+Run `npm.cmd run dev -- --port 5173 --strictPort` before the following PowerShell commands. The capture tool intercepts the development module in its own browser and supplies regular throttle, brake and steering inputs.
+
+```powershell
+$env:START = '420'
+node.exe tools/drive-qa.mjs .vite/m03-takeover/final 5173 bench 35 'low,medium,high'
+node.exe tools/drive-stats.mjs .vite/m03-takeover/final/low-bench.json
+node.exe tools/drive-qa.mjs .vite/m03-takeover/matched 5173 match-m02 0 low
+$env:QA_RATE = '8'
+$env:QA_REPEAT = '1'
+node.exe tools/drive-qa.mjs .vite/m03-takeover/traversal-fixed 5173 traverse-m03 360 low
+```
+
+The matched-performance table uses runtime commit `0cae7c62eed99b8e6eeb3572ed2c3c052e97a8db`. Use separate output directories to keep historical traces. The accelerated replay checks world streaming and driving coverage. Its frame times use the accelerated schedule and are excluded from the matched-performance table.
